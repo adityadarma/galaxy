@@ -213,14 +213,16 @@ impl Database {
         }
         let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let writable = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_WRITE);
-        let (connection, read_only) = match writable {
-            Ok(connection) => (connection, false),
-            Err(_) => (
-                Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .map_err(message)?,
-                true,
-            ),
+        let connection = match writable {
+            Ok(connection) => connection,
+            Err(_) => Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(message)?,
         };
+        // SQLite opens a write-protected file read-only without an error,
+        // so ask the connection instead of trusting the flags.
+        let read_only = connection
+            .is_readonly(rusqlite::DatabaseName::Main)
+            .map_err(message)?;
         // Another process (an app server, a migration) may hold a write lock
         // for a moment; wait briefly instead of failing at once.
         connection
@@ -680,6 +682,28 @@ mod tests {
         let empty = dir.path().join("empty.db");
         std::fs::write(&empty, "").unwrap();
         assert!(Database::open(&empty).is_err());
+    }
+
+    #[test]
+    fn a_write_protected_file_opens_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, path) = fixture();
+        assert!(!Database::open(&path).unwrap().is_read_only());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let database = Database::open(&path).unwrap();
+        assert!(database.is_read_only());
+        assert_eq!(
+            database
+                .update_cell(
+                    "users",
+                    &[Value::Integer(1)],
+                    "name",
+                    &Value::Text("x".into())
+                )
+                .unwrap_err(),
+            "the database is open read-only"
+        );
+        assert_eq!(database.page("users", 0, 10, None).unwrap().total, 3);
     }
 
     #[test]

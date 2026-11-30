@@ -1149,7 +1149,9 @@ enum FileGlyph {
         case "hs": (nil, "h.square.fill", .systemPurple)
         case "astro": (nil, "a.square.fill", .systemOrange)
         case "wasm": (nil, "cpu", .systemPurple)
-        case "sql", "sqlite", "sqlite3", "db", "mysql", "pgsql", "psql": (nil, "cylinder", .systemTeal)
+        // SQLite files go by many extensions; GeoPackage and MBTiles are SQLite too.
+        case "sql", "sqlite", "sqlite3", "db", "db3", "s3db", "sl3", "sqlitedb", "gpkg", "mbtiles",
+             "mysql", "pgsql", "psql": (nil, "cylinder", .systemTeal)
         case "csv", "tsv": (nil, "tablecells", .systemGreen)
         case "graphql", "gql": (nil, "circle.hexagongrid", .systemPink)
         case "proto": (nil, "arrow.left.arrow.right", .systemBlue)

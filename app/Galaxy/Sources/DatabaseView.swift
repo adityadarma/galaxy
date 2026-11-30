@@ -50,6 +50,7 @@ final class DatabaseView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     /// One line for the status bar.
     private(set) var summary = ""
+    private var placedDividers: Set<ObjectIdentifier> = []
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -60,7 +61,9 @@ final class DatabaseView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         split.dividerStyle = .thin
         split.addArrangedSubview(sidebarScroll)
         split.addArrangedSubview(content)
-        split.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
+        // Above the content's 250, so the table list keeps its width when the
+        // tab resizes, but below a divider drag or `setPosition` (490).
+        split.setHoldingPriority(.defaultLow + 1, forSubviewAt: 0)
         addSubview(split)
     }
 
@@ -285,6 +288,24 @@ final class DatabaseView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     override func layout() {
         super.layout()
         split.frame = bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        // Split views without a saved position start at an arbitrary one
+        // (a collapsed grid, a cut-off table list); set them once.
+        content.layoutSubtreeIfNeeded()
+        placeDivider(of: split, minLength: 600) { _ in 210 }
+        placeDivider(of: structureSplit, minLength: 300) { $0 * 0.55 }
+        placeDivider(of: querySplit, minLength: 300) { $0 * 0.35 }
+    }
+
+    /// Sets the divider once, when the split first reaches `minLength`: an
+    /// early layout at a placeholder size would leave it squeezed.
+    private func placeDivider(of splitView: NSSplitView, minLength: CGFloat,
+                              position: (CGFloat) -> CGFloat) {
+        let id = ObjectIdentifier(splitView)
+        let length = splitView.isVertical ? splitView.bounds.width : splitView.bounds.height
+        guard !placedDividers.contains(id), length >= minLength else { return }
+        placedDividers.insert(id)
+        splitView.setPosition(position(length).rounded(), ofDividerAt: 0)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -353,6 +374,11 @@ extension DatabaseView {
         bar.orientation = .horizontal
         bar.spacing = 8
         bar.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        // Keep the bar at the height of its controls; otherwise the stack
+        // stretches and the grid below gets only what is left. Hugging stays
+        // under the controls' compression resistance (750) so none is squashed.
+        bar.setHuggingPriority(.init(700), for: .vertical)
+        spacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
         bar.translatesAutoresizingMaskIntoConstraints = false
 
         // Data
@@ -390,7 +416,9 @@ extension DatabaseView {
         content.addSubview(bar)
         for view in [dataGrid.scrollView, structureSplit, querySplit] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(view)
+            // Below the bar: a scroll view's edge effect on macOS 26 draws
+            // past the top of its frame and would cover the controls.
+            content.addSubview(view, positioned: .below, relativeTo: bar)
             NSLayoutConstraint.activate([
                 view.topAnchor.constraint(equalTo: bar.bottomAnchor),
                 view.leadingAnchor.constraint(equalTo: content.leadingAnchor),

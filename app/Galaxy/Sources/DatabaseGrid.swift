@@ -3,6 +3,12 @@ import AppKit
 extension SqliteValue {
     var isNull: Bool { if case .null = self { true } else { false } }
     var isBlob: Bool { if case .blob = self { true } else { false } }
+    var isNumber: Bool {
+        switch self {
+        case .integer, .real: true
+        default: false
+        }
+    }
 
     /// Text shown in a grid cell, and copied by Copy Value.
     var displayText: String {
@@ -38,19 +44,28 @@ final class DatabaseGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     var onSort: ((String?, Bool) -> Void)?
 
     private static let cellID = NSUserInterfaceItemIdentifier("database-cell")
+    /// Every other row, a shade off the editor background.
+    private static let bandColor = NSColor(name: "GalaxyDatabaseBand") { appearance in
+        let base = Theme.editorBackground.resolved(for: appearance)
+        let ink = NSColor.labelColor.resolved(for: appearance)
+        return base.blended(withFraction: 0.035, of: ink) ?? base
+    }
 
     override init() {
         super.init()
         tableView.dataSource = self
         tableView.delegate = self
-        tableView.usesAlternatingRowBackgroundColors = true
+        // Rows take the editor's theme; every other row gets a faint band.
+        tableView.usesAlternatingRowBackgroundColors = false
+        tableView.backgroundColor = Theme.editorBackground
+        tableView.gridColor = .separatorColor
         tableView.allowsMultipleSelection = true
         tableView.allowsColumnReordering = false
         tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.style = .plain
         tableView.gridStyleMask = [.solidVerticalGridLineMask]
         tableView.intercellSpacing = NSSize(width: 6, height: 2)
-        tableView.rowHeight = 20
+        tableView.rowHeight = 22
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
@@ -61,6 +76,13 @@ final class DatabaseGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     /// Replaces the shown result. `sortable` adds header sorting.
     func show(columns: [String], rows: [[SqliteValue]], sortable: Bool = false,
               sort: (column: String, descending: Bool)? = nil) {
+        // Removing a sorted column or setting the descriptors calls back into
+        // `sortDescriptorsDidChange`. Reporting that would reload the owner,
+        // which calls `show` again in the middle of this one and leaves the
+        // table with the columns of both calls.
+        let handler = onSort
+        onSort = nil
+        defer { onSort = handler }
         if columns != self.columns {
             for column in tableView.tableColumns { tableView.removeTableColumn(column) }
             for (index, name) in columns.enumerated() {
@@ -72,25 +94,21 @@ final class DatabaseGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             }
         }
         for (index, column) in tableView.tableColumns.enumerated() {
-            column.sortDescriptorPrototype = sortable
+            column.sortDescriptorPrototype = sortable && index < columns.count
                 ? NSSortDescriptor(key: columns[index], ascending: true) : nil
         }
         self.columns = columns
         self.rows = rows
-        // Setting the descriptors calls back into `sortDescriptorsDidChange`.
         let descriptors = sort.map { [NSSortDescriptor(key: $0.column, ascending: !$0.descending)] } ?? []
         if tableView.sortDescriptors != descriptors {
-            let handler = onSort
-            onSort = nil
             tableView.sortDescriptors = descriptors
-            onSort = handler
         }
         tableView.reloadData()
     }
 
     private static func width(for name: String, rows: [[SqliteValue]], index: Int) -> CGFloat {
         let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        let samples = rows.prefix(50).map { $0[index].displayText.prefix(60) }
+        let samples = rows.prefix(50).map { index < $0.count ? $0[index].displayText.prefix(60) : "" }
         let widest = samples.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
         let title = (name as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)]).width
         return min(360, max(60, widest, title + 24) + 12)
@@ -101,25 +119,22 @@ final class DatabaseGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard let tableColumn, let column = tableView.tableColumns.firstIndex(of: tableColumn),
               row < rows.count, column < rows[row].count else { return nil }
-        let field = (tableView.makeView(withIdentifier: Self.cellID, owner: self) as? DatabaseCellField) ?? {
-            let field = DatabaseCellField()
-            field.identifier = Self.cellID
-            field.isBordered = false
-            field.drawsBackground = false
-            field.lineBreakMode = .byTruncatingTail
-            field.cell?.usesSingleLineMode = true
-            field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-            field.delegate = self
-            return field
-        }()
+        let cell = (tableView.makeView(withIdentifier: Self.cellID, owner: self) as? DatabaseCellView)
+            ?? DatabaseCellView(identifier: Self.cellID, delegate: self)
+        let field = cell.field
         let value = rows[row][column]
         // Newlines would grow the row; the full text shows while editing.
         field.show(display: value.displayText.replacingOccurrences(of: "\n", with: " "),
                    editing: value.isNull ? "" : value.displayText,
                    dimmed: value.isNull || value.isBlob)
+        field.alignment = value.isNumber ? .right : .natural
         field.isEditable = canEdit(row, column)
         field.setAccessibilityIdentifier("database-cell-\(row)-\(column)")
-        return field
+        return cell
+    }
+
+    func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        rowView.backgroundColor = row.isMultiple(of: 2) ? Theme.editorBackground : Self.bandColor
     }
 
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
@@ -146,6 +161,36 @@ final class DatabaseGrid: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         rows[row][column] = value
         tableView.reloadData(forRowIndexes: [row], columnIndexes: [column])
     }
+}
+
+/// Holds a cell's text field centered vertically in the row, which a bare
+/// field (drawn from the top of the row) is not.
+@MainActor
+final class DatabaseCellView: NSTableCellView {
+    let field = DatabaseCellField()
+
+    init(identifier: NSUserInterfaceItemIdentifier, delegate: NSTextFieldDelegate) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        field.isBordered = false
+        field.drawsBackground = false
+        field.lineBreakMode = .byTruncatingTail
+        field.cell?.usesSingleLineMode = true
+        field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        field.delegate = delegate
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        addSubview(field)
+        textField = field
+        NSLayoutConstraint.activate([
+            field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            field.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            field.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 }
 
 /// A grid cell that shows a one-line summary and edits the full value: NULL

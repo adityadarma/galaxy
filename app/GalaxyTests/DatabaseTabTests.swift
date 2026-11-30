@@ -48,6 +48,9 @@ final class DatabaseTabTests: XCTestCase {
         XCTAssertEqual(MediaKind.kind(for: db), .database)
         let plain = try makeDatabase("store")
         XCTAssertEqual(MediaKind.kind(for: plain), .database, "the header decides, not the extension")
+        for name in ["app.db3", "app.s3db", "app.sl3", "app.sqlitedb", "map.gpkg", "tiles.mbtiles"] {
+            XCTAssertEqual(MediaKind.kind(for: try makeDatabase(name)), .database, name)
+        }
         let fake = root.appendingPathComponent("fake.db")
         try Data("not sqlite\0".utf8).write(to: fake)
         XCTAssertNil(MediaKind.kind(for: fake))
@@ -183,6 +186,53 @@ final class DatabaseTabTests: XCTestCase {
         XCTAssertEqual(view.structureGrid.rows.map { $0[0] }, [.text(value: "id"), .text(value: "name"), .text(value: "score")])
         XCTAssertEqual(view.structureGrid.rows[1][2], .text(value: "yes"), "name is NOT NULL")
         XCTAssertTrue(view.structureText.string.hasPrefix("CREATE TABLE users"), view.structureText.string)
+    }
+
+    func testSwitchingTablesWhileSortedRebuildsTheColumnsOnce() throws {
+        let url = try makeDatabase()
+        let (c, view) = try openTab(url)
+        defer { c.window?.orderOut(nil) }
+        try selectUsers(view)
+        let table = view.dataGrid.tableView
+
+        // A header click: AppKit sets the descriptors, the grid reports the sort.
+        table.sortDescriptors = [NSSortDescriptor(key: "name", ascending: false)]
+        XCTAssertEqual(view.dataGrid.rows.map { $0[1] }, [.text(value: "bob"), .text(value: "ada")])
+
+        // Removing the sorted column used to reload the view in the middle of
+        // the rebuild, which added the new columns twice and crashed.
+        let scored = try XCTUnwrap(view.objects.first { $0.isView })
+        view.select(object: scored)
+        XCTAssertEqual(table.tableColumns.map(\.title), ["name"])
+        XCTAssertEqual(view.dataGrid.rows, [[.text(value: "ada")]])
+        XCTAssertEqual(table.sortDescriptors, [], "the sort belongs to the previous table")
+
+        try selectUsers(view)
+        XCTAssertEqual(table.tableColumns.map(\.title), ["id", "name", "score"])
+        XCTAssertEqual(view.dataGrid.rows.count, 2)
+    }
+
+    func testTheGridsFillTheTabBelowTheToolbar() throws {
+        let url = try makeDatabase()
+        let (c, view) = try openTab(url)
+        defer { c.window?.orderOut(nil) }
+        c.window?.setContentSize(NSSize(width: 1100, height: 640))
+        c.window?.contentView?.layoutSubtreeIfNeeded()
+
+        let rows = view.dataGrid.scrollView
+        let bar = try XCTUnwrap(view.modeControl.superview)
+        XCTAssertLessThan(bar.frame.height, 50, "the toolbar keeps its controls' height")
+        XCTAssertGreaterThanOrEqual(view.modeControl.frame.height, 20, "and does not squash them")
+        XCTAssertGreaterThan(rows.frame.height, view.bounds.height - 60, "the rows take the rest")
+        XCTAssertGreaterThanOrEqual(view.dataGrid.tableView.enclosingScrollView?.superview?.frame.minX ?? 0, 200,
+                                    "table names have room")
+
+        view.setMode(.structure)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(view.structureGrid.scrollView.frame.height, 150, "columns are visible")
+        view.setMode(.query)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(view.resultGrid.scrollView.frame.height, 150, "results are visible")
     }
 
     func testSQLConsoleRunsStatementsAndRefreshesTheTableList() async throws {
