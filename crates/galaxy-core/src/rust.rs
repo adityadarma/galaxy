@@ -1905,11 +1905,13 @@ impl RustEngine {
     }
 
     fn dependency_root(&self, path: &Path, name: &str) -> Option<Declaration> {
-        let dependency = self.dependency_for(path, name)?;
-        let package = self
-            .packages
-            .iter()
-            .find(|package| package.name == dependency.package)?;
+        let package = if let Some(dependency) = self.dependency_for(path, name) {
+            self.packages
+                .iter()
+                .find(|package| package.name == dependency.package)
+        } else {
+            self.own_library_package(path, name)
+        }?;
         let target = package
             .targets
             .iter()
@@ -2125,6 +2127,19 @@ impl RustEngine {
             };
             let source = self.declaration_source(sources, path, text, declaration)?;
             return named_return_type(source, declaration, None);
+        }
+        if function.kind() == "scoped_identifier" {
+            let name_node = function.child_by_field_name("name")?;
+            let name = name_node.utf8_text(text.as_bytes()).ok()?;
+            let declarations: Vec<_> = self
+                .resolve(path, name, name_node.start_byte())
+                .into_iter()
+                .filter(|item| item.kind == ItemKind::Function)
+                .collect();
+            if let [declaration] = declarations.as_slice() {
+                let source = self.declaration_source(sources, path, text, declaration)?;
+                return named_return_type(source, declaration, None);
+            }
         }
         let (owner, name) = match function.kind() {
             "scoped_identifier" => {
@@ -2447,6 +2462,11 @@ impl RustEngine {
             _ if target.len() > 1 => {
                 if let Some(dependency) = self.dependency_for(path, &target[0]) {
                     (dependency.package, target[1..target.len() - 1].to_vec())
+                } else if let Some(package) = self.own_library_package(path, &target[0]) {
+                    // Cargo exposes a package's library target to its binaries,
+                    // examples, benches and integration tests through the
+                    // extern prelude, just like a declared dependency.
+                    (package.name.clone(), target[1..target.len() - 1].to_vec())
                 } else if let Some(binding) = self.use_bindings(path).into_iter().find(|binding| {
                     !binding.glob
                         && binding.local == target[0]
@@ -2647,6 +2667,27 @@ impl RustEngine {
                     .map(|package| package.name.clone())
             })
             .unwrap_or_default()
+    }
+
+    /// The library target of the caller's own Cargo package is placed in the
+    /// extern prelude of its other targets. For example, `src/main.rs` in the
+    /// `app` package can address `src/lib.rs` as `app::...` without listing
+    /// `app` under `[dependencies]`.
+    fn own_library_package(&self, path: &Path, name: &str) -> Option<&CargoPackage> {
+        let path = self.canonical(path);
+        let package = self
+            .packages
+            .iter()
+            .filter(|package| path.starts_with(&package.root))
+            .max_by_key(|package| package.root.components().count())?;
+        if package.name != name {
+            return None;
+        }
+        let library = package
+            .targets
+            .iter()
+            .find(|target| target.root.file_name().is_some_and(|file| file == "lib.rs"))?;
+        (path != self.canonical(&library.root)).then_some(package)
     }
 
     fn dependency_for(&self, path: &Path, name: &str) -> Option<CargoDependency> {
@@ -7567,6 +7608,40 @@ mod tests {
     }
 
     #[test]
+    fn definition_follows_scoped_free_function_return_type() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let lib = root.path().join("src/lib.rs");
+        let config = root.path().join("src/config.rs");
+        let main = root.path().join("src/main.rs");
+        let library_source = "pub mod config;\npub struct ApplicationBuilder;\nimpl ApplicationBuilder {\n    pub fn build(self) {}\n}\n";
+        std::fs::write(&lib, library_source).unwrap();
+        std::fs::write(
+            &config,
+            "use crate::ApplicationBuilder;\npub fn register(builder: ApplicationBuilder) -> ApplicationBuilder { builder }\n",
+        )
+        .unwrap();
+        let source = "fn main() {\n    app::config::register(todo!()).build();\n}\n";
+        std::fs::write(&main, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let line = source.lines().nth(1).unwrap();
+        let column = line.find("build").unwrap() as u32 + 1;
+        let definitions = engine.definition(&main, source, 1, column);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert_eq!(definitions[0].path, lib.canonicalize().unwrap());
+        assert_eq!(definitions[0].line, 3);
+        let hover = engine.hover(&main, source, 1, column).unwrap();
+        assert!(hover.markdown.contains("pub fn build"), "{hover:?}");
+    }
+
+    #[test]
     fn member_completion_and_definition_infer_function_return_type() {
         let path = Path::new("/tmp/lib.rs");
         let source = "struct Coffee;\nimpl Coffee { fn brew(&self) {} }\nfn make_coffee() -> Coffee { Coffee }\nfn main() { let coffee = make_coffee(); coffee.br; coffee.brew(); }";
@@ -8488,6 +8563,54 @@ impl Migrator {\n\
 
         std::fs::write(&lib, "pub fn run() {}\npub fn stop() {}\n").unwrap();
         assert_ne!(fingerprint(), original);
+    }
+
+    #[test]
+    fn binary_target_resolves_its_own_library_crate_path() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let lib = root.path().join("src/lib.rs");
+        let kernel = root.path().join("src/kernel.rs");
+        let main = root.path().join("src/main.rs");
+        std::fs::write(&lib, "pub mod kernel;\n").unwrap();
+        std::fs::write(&kernel, "pub fn console() {}\n").unwrap();
+        let source = "fn main() {\n    let app = ();\n    app::kernel::console();\n}\n";
+        std::fs::write(&main, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let line = source.lines().nth(2).unwrap();
+        let definition = |engine: &mut RustEngine, name: &str| {
+            let column = line.find(name).unwrap() as u32 + 1;
+            engine.definition(&main, source, 2, column)
+        };
+
+        let crate_root = definition(&mut engine, "app");
+        assert_eq!(crate_root.len(), 1, "{crate_root:?}");
+        assert_eq!(crate_root[0].path, lib.canonicalize().unwrap());
+        let app_column = line.find("app").unwrap() as u32 + 1;
+        let app_hover = engine.hover(&main, source, 2, app_column).unwrap();
+        assert!(app_hover.markdown.contains("crate app"), "{app_hover:?}");
+
+        let module = definition(&mut engine, "kernel");
+        assert_eq!(module.len(), 1, "{module:?}");
+        assert_eq!(module[0].path, lib.canonicalize().unwrap());
+        let kernel_column = line.find("kernel").unwrap() as u32 + 1;
+        let kernel_hover = engine.hover(&main, source, 2, kernel_column).unwrap();
+        assert!(
+            kernel_hover.markdown.contains("pub mod kernel"),
+            "{kernel_hover:?}"
+        );
+
+        let function = definition(&mut engine, "console");
+        assert_eq!(function.len(), 1, "{function:?}");
+        assert_eq!(function[0].path, kernel.canonicalize().unwrap());
+        assert_eq!(function[0].line, 0);
     }
 
     #[test]

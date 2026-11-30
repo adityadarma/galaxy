@@ -221,7 +221,7 @@ impl SyntaxLanguage {
             // block nodes now and leaves inline styling as plain text.
             Self::Markdown => tree_sitter_md_025::HIGHLIGHT_QUERY_BLOCK,
             Self::Python => tree_sitter_python::HIGHLIGHTS_QUERY,
-            Self::Go => tree_sitter_go::HIGHLIGHTS_QUERY,
+            Self::Go => go_highlights(),
             Self::Html | Self::Blade | Self::Vue | Self::Svelte => html_highlights(),
             Self::Xml => tree_sitter_xml::XML_HIGHLIGHT_QUERY,
             Self::Css => css_highlights(),
@@ -560,6 +560,19 @@ fn php_highlights() -> &'static str {
     })
 }
 
+/// Go's upstream query leaves package identifiers and structural punctuation
+/// unscoped. Punctuation captures also feed `rainbow_brackets`, so without
+/// these runs every `()`, `[]`, and `{}` falls back to the plain foreground.
+fn go_highlights() -> &'static str {
+    static QUERY: OnceLock<String> = OnceLock::new();
+    QUERY.get_or_init(|| {
+        format!(
+            "{}\n(package_identifier) @namespace\n[\"(\" \")\" \"[\" \"]\" \"{{\" \"}}\" \",\" \".\" \";\" \":\" \"...\"] @punctuation\n",
+            tree_sitter_go::HIGHLIGHTS_QUERY
+        )
+    })
+}
+
 /// JSON's upstream query colors values but intentionally leaves structural
 /// delimiters plain. The editor uses the same punctuation scope for every
 /// bracket family, matching JavaScript and TypeScript.
@@ -836,6 +849,7 @@ impl HighlightScope {
             "operator" => Some(Self::Operator),
             "property" | "field" => Some(Self::Property),
             "punctuation" | "delimiter" => Some(Self::Punctuation),
+            "escape" => Some(Self::String),
             "string" | "character" | "text" => Some(Self::String),
             "tag" => Some(Self::Tag),
             "type" | "namespace" => Some(Self::Type),
