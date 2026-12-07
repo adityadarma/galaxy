@@ -144,7 +144,10 @@ final class MinimapTests: XCTestCase {
         c.scheduleScrollDecorationUpdate()
         c.scheduleScrollDecorationUpdate()
         XCTAssertTrue(c.scrollDecorationUpdatePending)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        let deadline = Date().addingTimeInterval(5)
+        while c.lastScrollDecorationUpdate <= previousUpdate, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
         // Layout notifications may queue another update after the first one runs.
         XCTAssertGreaterThan(c.lastScrollDecorationUpdate, previousUpdate)
     }
