@@ -1863,6 +1863,14 @@ impl RustEngine {
             // through to a global name-only lookup. If its owner cannot be
             // resolved yet, returning another type's `new` is worse than no
             // target and produces misleading navigation/hover results.
+            if !declarations.is_empty() {
+                return declarations;
+            }
+            if let Some(variants) = self.resolve_enum_variant(path, text, name, at)
+                && !variants.is_empty()
+            {
+                return variants;
+            }
             return declarations;
         }
         if let Some((_, text)) = self.document(path)
