@@ -85,6 +85,18 @@ final class CoreBridge {
         }
     }
 
+    /// Reading diagnostics takes the same Rust locks as analysis workers.
+    /// Keep that wait off AppKit's main thread.
+    func readProblems(
+        completion: @escaping @MainActor @Sendable ([ProblemInfo]) -> Void
+    ) {
+        let core = core
+        analysisQueue.async {
+            let problems = core.problems()
+            Task { @MainActor in completion(problems) }
+        }
+    }
+
     func refreshWorkspaceIndexes(root: String) {
         core.refreshWorkspaceIndexes(root: root)
     }

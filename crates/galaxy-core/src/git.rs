@@ -1732,12 +1732,31 @@ pub fn stage_all(root: &Path) -> io::Result<()> {
     git_path_command(root, ["add", "-A"])
 }
 
+/// A repository without commits has no `HEAD` for `git restore --staged` to
+/// restore from, so entries are dropped from the index instead.
+fn has_head(root: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 pub fn unstage(root: &Path, path: &str) -> io::Result<()> {
-    git_path_command(root, ["restore", "--staged", "--", path])
+    if has_head(root) {
+        git_path_command(root, ["restore", "--staged", "--", path])
+    } else {
+        git_path_command(root, ["rm", "-r", "--cached", "-q", "--", path])
+    }
 }
 
 pub fn unstage_all(root: &Path) -> io::Result<()> {
-    git_path_command(root, ["restore", "--staged", "."])
+    if has_head(root) {
+        git_path_command(root, ["restore", "--staged", "."])
+    } else {
+        git_path_command(root, ["rm", "-r", "--cached", "-q", "--", "."])
+    }
 }
 
 pub fn commit(root: &Path, message: &str) -> io::Result<()> {
@@ -1788,6 +1807,33 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn unstage_works_before_the_first_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        run(dir.path(), ["init", "-b", "main"]);
+        fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        stage_all(dir.path()).unwrap();
+
+        unstage(dir.path(), "a.txt").unwrap();
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "b.txt");
+
+        unstage_all(dir.path()).unwrap();
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+    }
 
     #[test]
     fn reads_branch_and_changed_files() {

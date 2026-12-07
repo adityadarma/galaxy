@@ -630,15 +630,21 @@ fn html_highlights() -> &'static str {
     })
 }
 
-/// The upstream Rust query styles attribute names but leaves `#[...]`
-/// delimiters unscoped, causing `#` to fall back to the plain foreground.
+/// The upstream Rust query styles attribute names but leaves `#[...]` and
+/// `quote!` interpolation delimiters unscoped, causing `#` to fall back to
+/// the plain foreground.
 /// It also skips `macro_rules!` metavariables (`$ty`), fragment specifiers
 /// (`ident`, `expr`) and most operators, which would all render plain.
+/// `/` is matched only in expressions and macro bodies: the third slash of
+/// a `///` doc comment is the same token and would otherwise take the
+/// operator color.
+/// In a repetition (`$( .. ),*`) the `$` has no capture upstream; it takes
+/// the operator color, like the `*` or `+` that closes it.
 fn rust_highlights() -> &'static str {
     static QUERY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     QUERY.get_or_init(|| {
         format!(
-            "(identifier) @variable\n(shorthand_field_identifier) @variable\n{}\n[\"#\" \"[\" \"]\"] @punctuation\n(scoped_identifier path: (identifier) @type name: (identifier) @constant)\n(metavariable) @variable\n(fragment_specifier) @type\n[\"?\" \"=>\" \"->\"] @punctuation\n[\"=\" \"+=\" \"-=\" \"*=\" \"/=\" \"%=\" \"^=\" \"&=\" \"|=\" \"<<=\" \">>=\" \"+\" \"-\" \"/\" \"%\" \"==\" \"!=\" \"&&\" \"||\" \"^\" \"|\" \"<<\" \">>\" \"..\" \"..=\" \"...\" \"@\"] @operator\n(unary_expression \"!\" @operator)\n(binary_expression [\"<\" \">\" \"<=\" \">=\"] @operator)\n(token_tree [\"<\" \">\"] @operator)\n",
+            "(identifier) @variable\n(shorthand_field_identifier) @variable\n{}\n[\"[\" \"]\"] @punctuation\n(attribute_item \"#\" @punctuation)\n(token_tree \"#\" @operator)\n(scoped_identifier path: (identifier) @type name: (identifier) @constant)\n(metavariable) @variable\n(fragment_specifier) @type\n[\"?\" \"=>\" \"->\"] @punctuation\n[\"=\" \"+=\" \"-=\" \"*=\" \"/=\" \"%=\" \"^=\" \"&=\" \"|=\" \"<<=\" \">>=\" \"+\" \"-\" \"%\" \"==\" \"!=\" \"&&\" \"||\" \"^\" \"|\" \"<<\" \">>\" \"..\" \"..=\" \"...\" \"@\"] @operator\n(unary_expression \"!\" @operator)\n(binary_expression [\"<\" \">\" \"<=\" \">=\" \"/\"] @operator)\n(token_tree \"/\" @operator)\n(token_tree [\"<\" \">\"] @operator)\n(token_repetition \"$\" @operator)\n(token_repetition_pattern \"$\" @operator)\n",
             tree_sitter_rust::HIGHLIGHTS_QUERY
         )
     })
@@ -5064,5 +5070,121 @@ mod tests {
                 "`{token}` has no highlight scope"
             );
         }
+    }
+
+    #[test]
+    fn rust_doc_comment_markers_take_the_comment_color() {
+        let language = SyntaxLanguage::Rust;
+        let source = "/// Doc `code`.\n//! Inner.\n/** Block. */\nfn f(a: u8) -> u8 { a / 2 }\n";
+        let mut parser = Parser::new();
+        parser.set_language(&language.grammar()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let doc = Document::from_text(source);
+        let runs = style_runs_for_viewport(&doc, &tree, language, 0, 10);
+        for line in 0..3 {
+            let scopes: Vec<_> = runs
+                .iter()
+                .filter(|r| r.line == line)
+                .map(|r| r.scope)
+                .collect();
+            assert!(
+                scopes.iter().all(|&scope| scope == HighlightScope::Comment),
+                "line {line}: {scopes:?}"
+            );
+        }
+        let slash = source.lines().nth(3).unwrap().find(" / ").unwrap() + 1;
+        assert!(
+            runs.iter().any(|r| r.line == 3
+                && r.start <= slash
+                && slash < r.end
+                && r.scope == HighlightScope::Operator),
+            "division keeps the operator color"
+        );
+    }
+
+    #[test]
+    fn rust_macro_repetitions_color_dollar_like_their_operator() {
+        let language = SyntaxLanguage::Rust;
+        let source = "macro_rules! m {\n    ($($a:ident),* $(,)?) => { $(mod $a;)+ };\n}\n";
+        let mut parser = Parser::new();
+        parser.set_language(&language.grammar()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let doc = Document::from_text(source);
+        let runs = style_runs_for_viewport(&doc, &tree, language, 0, 10);
+        // The last run covering a column is the one drawn.
+        let scope_at = |line: usize, column: usize| {
+            runs.iter()
+                .rev()
+                .find(|r| r.line == line && r.start <= column && column < r.end)
+                .map(|r| r.scope)
+        };
+        let line = source.lines().nth(1).unwrap();
+        let columns = |needle: &str| {
+            line.match_indices(needle)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        for column in columns("$(") {
+            assert_eq!(
+                scope_at(1, column),
+                Some(HighlightScope::Operator),
+                "`$` at {column}"
+            );
+        }
+        for needle in [",*", ")+"] {
+            let column = line.find(needle).unwrap() + 1;
+            assert_eq!(
+                scope_at(1, column),
+                Some(HighlightScope::Operator),
+                "`{needle}`"
+            );
+        }
+        let metavariable = line.find("$a").unwrap();
+        assert_eq!(
+            scope_at(1, metavariable),
+            Some(HighlightScope::Variable),
+            "`$a` keeps its color"
+        );
+    }
+
+    #[test]
+    fn rust_quote_interpolation_hash_uses_operator_color() {
+        let language = SyntaxLanguage::Rust;
+        let source = "fn expand() { quote! { #value #( #items ),* } }\n";
+        let mut parser = Parser::new();
+        parser.set_language(&language.grammar()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let doc = Document::from_text(source);
+        let runs = style_runs_for_viewport(&doc, &tree, language, 0, 1);
+        let scope_at = |column: usize| {
+            runs.iter()
+                .rev()
+                .find(|run| run.line == 0 && run.start <= column && column < run.end)
+                .map(|run| run.scope)
+        };
+        for (column, _) in source.match_indices('#') {
+            assert_eq!(
+                scope_at(column),
+                Some(HighlightScope::Operator),
+                "`#` at {column}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_attribute_hash_remains_punctuation() {
+        let language = SyntaxLanguage::Rust;
+        let source = "#[derive(Debug)]\nstruct Model;\n";
+        let mut parser = Parser::new();
+        parser.set_language(&language.grammar()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let doc = Document::from_text(source);
+        let runs = style_runs_for_viewport(&doc, &tree, language, 0, 1);
+        assert!(runs.iter().any(|run| {
+            run.line == 0
+                && run.start == 0
+                && run.end == 1
+                && run.scope == HighlightScope::Punctuation
+        }));
     }
 }

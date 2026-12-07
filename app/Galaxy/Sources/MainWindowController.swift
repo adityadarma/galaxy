@@ -250,6 +250,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     var syntaxEvictionTimer: Timer?
     var lspTimer: Timer?
     private var lastProblemsRefresh = Date.distantPast
+    private var problemsRefreshPending = false
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     var globalSettingsURL = GalaxySettings.globalURL
     var settingsModified: Date?
@@ -667,33 +668,40 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self?.refreshCodeActions()
                 self?.refreshDocumentSymbols()
                 self?.reloadSettings()
-                guard let self, Date().timeIntervalSince(self.lastProblemsRefresh) >= 1 else { return }
+                guard let self,
+                      !self.problemsRefreshPending,
+                      Date().timeIntervalSince(self.lastProblemsRefresh) >= 1
+                else { return }
                 self.lastProblemsRefresh = .now
-                let allProblems = self.bridge.core.problems()
-                // Analysis workers can finish after the user switches folders.
-                // Never let a late result from the previous workspace leak
-                // into the new workspace's Problems panel or editor gutter.
-                let problems: [ProblemInfo]
-                if let root = self.workspace?.root() {
-                    let rootURI = "file://\(URL(fileURLWithPath: root).standardizedFileURL.path)/"
-                    problems = allProblems.filter {
-                        $0.uri.hasPrefix(rootURI) && !$0.uri.contains("/node_modules/")
+                self.problemsRefreshPending = true
+                self.bridge.readProblems { [weak self] allProblems in
+                    guard let self else { return }
+                    self.problemsRefreshPending = false
+                    // Analysis workers can finish after the user switches folders.
+                    // Never let a late result from the previous workspace leak
+                    // into the new workspace's Problems panel or editor gutter.
+                    let problems: [ProblemInfo]
+                    if let root = self.workspace?.root() {
+                        let rootURI = "file://\(URL(fileURLWithPath: root).standardizedFileURL.path)/"
+                        problems = allProblems.filter {
+                            $0.uri.hasPrefix(rootURI) && !$0.uri.contains("/node_modules/")
+                        }
+                    } else {
+                        problems = allProblems
                     }
-                } else {
-                    problems = allProblems
-                }
-                self.problemsPanel.update(problems, workspaceRoot: self.workspace?.root())
-                self.problemsPanel.isHidden = self.bottomPanelTab != .problems
-                self.bottomPanelHeader.setProblemCount(problems.count)
-                if let document = self.activeTab?.doc {
-                    let markers = problems.filter { $0.uri == "file://\(document.path())" }
-                        .map { ($0.line, $0.severity) }
-                    self.scrollView.ruler.update(markers: markers, lineCount: document.lineCount())
-                    // Redraw only when diagnostics change, not every 100 ms.
-                    let revision = document.diagnosticsRevision()
-                    if revision != self.lastDiagnosticsRevision {
-                        self.lastDiagnosticsRevision = revision
-                        self.editorView.needsDisplay = true
+                    self.problemsPanel.update(problems, workspaceRoot: self.workspace?.root())
+                    self.problemsPanel.isHidden = self.bottomPanelTab != .problems
+                    self.bottomPanelHeader.setProblemCount(problems.count)
+                    if let document = self.activeTab?.doc {
+                        let markers = problems.filter { $0.uri == "file://\(document.path())" }
+                            .map { ($0.line, $0.severity) }
+                        self.scrollView.ruler.update(markers: markers, lineCount: document.lineCount())
+                        // Redraw only when diagnostics change, not every 100 ms.
+                        let revision = document.diagnosticsRevision()
+                        if revision != self.lastDiagnosticsRevision {
+                            self.lastDiagnosticsRevision = revision
+                            self.editorView.needsDisplay = true
+                        }
                     }
                 }
             }

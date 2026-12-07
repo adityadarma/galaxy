@@ -124,6 +124,64 @@ fn rust_definition_comes_from_the_engine() {
 }
 
 #[test]
+fn rust_navigation_resolves_imported_associated_function() {
+    let dir = tempfile::tempdir().unwrap();
+    let dependency = dir.path().join("authentication");
+    let facade = dir.path().join("bylait");
+    let app = dir.path().join("app");
+    for package in [&dependency, &facade, &app] {
+        std::fs::create_dir_all(package.join("src")).unwrap();
+    }
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"authentication\", \"bylait\", \"app\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = \"bylait-authentication\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dependency.join("src/lib.rs"),
+        "pub struct AuthConfig;\nimpl AuthConfig { pub fn new(value: u8) -> Self { Self } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        facade.join("Cargo.toml"),
+        "[package]\nname = \"bylait\"\nversion = \"0.1.0\"\n[features]\nauthentication = [\"dep:bylait-authentication\"]\n[dependencies]\nbylait-authentication = { path = \"../authentication\", optional = true }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        facade.join("src/lib.rs"),
+        "#[cfg(feature = \"authentication\")] pub use bylait_authentication as authentication;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nbylait = { path = \"../bylait\", features = [\"authentication\"] }\n",
+    )
+    .unwrap();
+    let source = "use bylait::authentication::AuthConfig;\nfn auth() { AuthConfig::new(1); }\n";
+    let path = app.join("src/config/auth.rs");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, source).unwrap();
+    let core = Core::new();
+    let document = core
+        .open_document(path.to_string_lossy().into_owned())
+        .unwrap();
+    let column = source.lines().nth(1).unwrap().find("new").unwrap() as u64;
+
+    until("Rust associated function definition", || {
+        core.request_definition_for_navigation(document.clone(), 1, column, "definition".into())
+    });
+    let found = core.definition_locations(document);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].uri.ends_with("authentication/src/lib.rs"));
+    assert_eq!(found[0].line, 1);
+}
+
+#[test]
 fn rust_navigation_resolves_dependency_constant_and_into_at_editor_positions() {
     let dir = tempfile::tempdir().unwrap();
     let dependency = dir.path().join("tree-sitter-typescript");

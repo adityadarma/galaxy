@@ -107,15 +107,17 @@ extension MainWindowController {
             let settings = global.merged(with: workspace)
             if let ws = self.workspace {
                 _ = bridge.setPHPAnalyzerTarget(root: ws.root(), version: settings.phpVersion)
-                bridge.refreshWorkspaceIndexes(root: ws.root())
+                // Opening a workspace already starts built-in indexing. Do not
+                // queue a second full pass unless exclusions changed its file set.
+                if ws.setExplorerExcludes(globs: settings.effectiveFilesExclude) {
+                    bridge.refreshWorkspaceIndexes(root: ws.root())
+                    explorer.refresh()
+                }
             }
             autoClosingTags = settings.effectiveAutoClosingTags
             linkedEditing = settings.effectiveLinkedEditing
         setGitBlame(settings.effectiveGitBlame)
             setInlineParameterHints(settings.effectiveInlineParameterHints)
-            if let ws = self.workspace, ws.setExplorerExcludes(globs: settings.effectiveFilesExclude) {
-                explorer.refresh()
-            }
             autoSaveMode = settings.effectiveAutoSave
             formatOnSave = settings.effectiveFormatOnSave
             autoSaveDelay = settings.effectiveAutoSaveDelay

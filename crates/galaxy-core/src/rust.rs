@@ -1322,7 +1322,9 @@ impl RustEngine {
                 }
                 type_name.to_owned()
             }
-            "call_expression" => self.call_result_type(path, text, value, sources)?,
+            "call_expression" | "await_expression" | "try_expression" => {
+                self.binding_value_type(path, text, value, sources)?
+            }
             "macro_invocation" => vec_literal_type(text, declaration, value, name)?,
             _ => return None,
         };
@@ -1334,6 +1336,63 @@ impl RustEngine {
         })
     }
 
+    /// The value assigned to a `let` binding. `await` unwraps the future and
+    /// `?` unwraps `Result<T, E>`, so their labels describe the local value.
+    fn binding_value_type(
+        &self,
+        path: &Path,
+        text: &str,
+        value: Node<'_>,
+        sources: &mut HashMap<PathBuf, Option<String>>,
+    ) -> Option<String> {
+        match value.kind() {
+            "call_expression" => self.call_result_type_for_binding(path, text, value, sources),
+            "await_expression" => {
+                let inner = value.named_child(0)?;
+                self.binding_value_type(path, text, inner, sources)
+            }
+            "try_expression" => {
+                let inner = value.named_child(0)?;
+                let result = self.binding_value_type(path, text, inner, sources)?;
+                result_success_type(&result)
+            }
+            _ => None,
+        }
+    }
+
+    /// Like [`Self::call_result_type`], but a binding reached through `await`
+    /// may safely use an async function's written output type.
+    fn call_result_type_for_binding(
+        &self,
+        path: &Path,
+        text: &str,
+        call: Node<'_>,
+        sources: &mut HashMap<PathBuf, Option<String>>,
+    ) -> Option<String> {
+        let function = call.child_by_field_name("function")?;
+        if function.kind() != "field_expression" {
+            return self.call_result_type(path, text, call, sources);
+        }
+        let receiver = function.child_by_field_name("value")?;
+        let owner = self.expression_type(path, text, receiver, sources, 0)?;
+        let name = function
+            .child_by_field_name("field")?
+            .utf8_text(text.as_bytes())
+            .ok()?;
+        let declarations = narrow_member_kind(self.member_matches(&owner, name), true);
+        let [declaration] = declarations.as_slice() else {
+            return None;
+        };
+        let source = self.declaration_source(sources, path, text, declaration)?;
+        rust_return_type_at_with_async(
+            source,
+            declaration.line,
+            declaration.column,
+            Some(&owner),
+            true,
+        )
+    }
+
     /// The written return type of the single function that `call` names.
     fn call_result_type(
         &self,
@@ -1343,6 +1402,20 @@ impl RustEngine {
         sources: &mut HashMap<PathBuf, Option<String>>,
     ) -> Option<String> {
         let function = call.child_by_field_name("function")?;
+        if function.kind() == "field_expression" {
+            let receiver = function.child_by_field_name("value")?;
+            let owner = self.expression_type(path, text, receiver, sources, 0)?;
+            let name = function
+                .child_by_field_name("field")?
+                .utf8_text(text.as_bytes())
+                .ok()?;
+            let declarations = narrow_member_kind(self.member_matches(&owner, name), true);
+            let [declaration] = declarations.as_slice() else {
+                return None;
+            };
+            let source = self.declaration_source(sources, path, text, declaration)?;
+            return rust_return_type_at(source, declaration.line, declaration.column, Some(&owner));
+        }
         let (name, owner) = match function.kind() {
             "identifier" => (function, None),
             "scoped_identifier" => {
@@ -1410,15 +1483,93 @@ impl RustEngine {
                     .collect();
             }
         }
+        if let Some(declaration) = self.attribute_definition(path, text, byte) {
+            return vec![Target {
+                path: declaration.path,
+                line: declaration.line,
+                column: declaration.column,
+            }];
+        }
         self.resolve(path, &name, cursor_byte(text, line, column))
             .into_iter()
-            .map(|item| Target {
-                path: item.path,
-                line: item.line,
-                column: item.column,
+            .map(|item| {
+                let target = self
+                    .generated_configs_macro_definition(&item)
+                    .unwrap_or(item);
+                Target {
+                    path: target.path,
+                    line: target.line,
+                    column: target.column,
+                }
             })
             .take(MAX_ITEMS)
             .collect()
+    }
+
+    /// A `register` function synthesized from `bylait::core::configs!` should
+    /// navigate to the macro definition rather than its expansion site.
+    fn generated_configs_macro_definition(&self, declaration: &Declaration) -> Option<Declaration> {
+        if declaration.name != "register"
+            || !declaration
+                .signature
+                .starts_with("pub fn register(builder: ApplicationBuilder)")
+        {
+            return None;
+        }
+        let source = self
+            .open
+            .get(&declaration.path)
+            .map(|(_, _, text)| text.clone())
+            .or_else(|| std::fs::read_to_string(&declaration.path).ok())?;
+        if !source.contains("configs!") {
+            return None;
+        }
+        let definitions: Vec<_> = self
+            .declarations_named("configs")
+            .into_iter()
+            .filter(|item| item.signature == "macro_rules! configs")
+            .collect();
+        (definitions.len() == 1)
+            .then(|| definitions.into_iter().next())
+            .flatten()
+    }
+
+    /// Helper attributes such as `#[model(required)]` are interpreted by a
+    /// derive macro on the surrounding struct. Their definition is the derive
+    /// implementation, not a standalone Rust item.
+    fn attribute_definition(&self, _path: &Path, text: &str, at: usize) -> Option<Declaration> {
+        let tree = parse_tree(text)?;
+        let mut node = tree.root_node().descendant_for_byte_range(at, at)?;
+        while node.kind() != "attribute_item" {
+            node = node.parent()?;
+        }
+        let attribute = node.named_child(0)?;
+        let attribute_name = attribute.named_child(0)?.utf8_text(text.as_bytes()).ok()?;
+        if attribute_name != "model" {
+            return None;
+        }
+        let owner = enclosing_derived_item(tree.root_node(), node)
+            .or_else(|| following_derived_item(tree.root_node(), node))?;
+        let before = &text[..owner.start_byte()];
+        let derives_model = before
+            .rfind("#[derive")
+            .and_then(|start| {
+                before[start..]
+                    .find(']')
+                    .map(|end| &before[start..=start + end])
+            })
+            .is_some_and(|derive| derive.contains("Model"));
+        if !derives_model {
+            return None;
+        }
+        let matches: Vec<_> = self
+            .declarations_named("derive_model")
+            .into_iter()
+            .filter(|item| item.crate_name == "bylait_database_derive")
+            .collect();
+        (matches.len() == 1)
+            .then(|| matches.into_iter().next())
+            .flatten()
     }
 
     pub fn hover(
@@ -1707,8 +1858,11 @@ impl RustEngine {
     fn resolve(&self, path: &Path, name: &str, at: usize) -> Vec<Declaration> {
         if let Some((_, text)) = self.document(path)
             && let Some(declarations) = self.resolve_scoped_path(path, text, at)
-            && !declarations.is_empty()
         {
+            // A qualified path such as `ServeCommand::new` must never fall
+            // through to a global name-only lookup. If its owner cannot be
+            // resolved yet, returning another type's `new` is worse than no
+            // target and produces misleading navigation/hover results.
             return declarations;
         }
         if let Some((_, text)) = self.document(path)
@@ -1727,6 +1881,21 @@ impl RustEngine {
             && let Some(declaration) = std_prelude_trait_method(name)
         {
             return vec![declaration];
+        }
+        if let Some((_, text)) = self.document(path)
+            && parse_tree(text).is_some_and(|tree| member_access_at(tree.root_node(), at).is_some())
+        {
+            // Preserve the legacy fallback for builder methods whose receiver
+            // cannot yet be inferred, but never turn `.modules(...)` into the
+            // unrelated `mod modules;` declaration.
+            let functions: Vec<_> = self
+                .resolve_nonlocal(path, name)
+                .into_iter()
+                .filter(|item| item.kind == ItemKind::Function)
+                .collect();
+            return (functions.len() == 1)
+                .then_some(functions)
+                .unwrap_or_default();
         }
         if let Some((_, text)) = self.document(path)
             && let Some(local) = local_declaration(path, text, name, at)
@@ -1804,7 +1973,7 @@ impl RustEngine {
             return Some(declarations);
         }
         let associated = self.resolve_associated_item(path, &target);
-        (!associated.is_empty()).then_some(associated)
+        Some(associated)
     }
 
     /// `Type::item` and `module::Type::item`: resolve the owner type, then
@@ -2131,6 +2300,12 @@ impl RustEngine {
         if function.kind() == "scoped_identifier" {
             let name_node = function.child_by_field_name("name")?;
             let name = name_node.utf8_text(text.as_bytes()).ok()?;
+            let owner = function
+                .child_by_field_name("path")?
+                .utf8_text(text.as_bytes())
+                .ok()?
+                .rsplit("::")
+                .next()?;
             let declarations: Vec<_> = self
                 .resolve(path, name, name_node.start_byte())
                 .into_iter()
@@ -2138,7 +2313,7 @@ impl RustEngine {
                 .collect();
             if let [declaration] = declarations.as_slice() {
                 let source = self.declaration_source(sources, path, text, declaration)?;
-                return named_return_type(source, declaration, None);
+                return named_return_type(source, declaration, Some(owner));
             }
         }
         let (owner, name) = match function.kind() {
@@ -2426,21 +2601,19 @@ impl RustEngine {
         };
         let current_crate = self.crate_for(path);
         let current = self.module_for(path);
+        // `target` always has a final declaration name here. Its intermediate
+        // module portion can still be empty (`crate`, `self`, `super`). Do not
+        // form `1..0` for those one-segment paths: Rust treats a reversed
+        // range as a panic even through `slice::get`.
+        let intermediate = target
+            .get(1..)
+            .and_then(|segments| segments.split_last().map(|(_, module)| module))
+            .unwrap_or_default();
         let (crate_name, module) = match target.first().map(String::as_str) {
-            Some("crate") => (
-                current_crate,
-                target
-                    .get(1..target.len().saturating_sub(1))
-                    .unwrap_or_default()
-                    .to_vec(),
-            ),
+            Some("crate") => (current_crate, intermediate.to_vec()),
             Some("self") => {
                 let mut module = current;
-                module.extend_from_slice(
-                    target
-                        .get(1..target.len().saturating_sub(1))
-                        .unwrap_or_default(),
-                );
+                module.extend_from_slice(intermediate);
                 (current_crate, module)
             }
             Some("super") => {
@@ -2452,11 +2625,11 @@ impl RustEngine {
                 for _ in 0..parents {
                     module.pop();
                 }
-                module.extend_from_slice(
-                    target
-                        .get(parents..target.len().saturating_sub(1))
-                        .unwrap_or_default(),
-                );
+                let nested = target
+                    .get(parents..)
+                    .and_then(|segments| segments.split_last().map(|(_, module)| module))
+                    .unwrap_or_default();
+                module.extend_from_slice(nested);
                 (current_crate, module)
             }
             _ if target.len() > 1 => {
@@ -2637,19 +2810,20 @@ impl RustEngine {
     }
 
     fn crate_for(&self, path: &Path) -> String {
+        let canonical = self.canonical(path);
         if let Some(name) = self
             .crate_names
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(path)
+            .get(&canonical)
         {
             return name.clone();
         }
-        let name = self.crate_for_uncached(path);
+        let name = self.crate_for_uncached(&canonical);
         self.crate_names
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(path.to_path_buf(), name.clone());
+            .insert(canonical, name.clone());
         name
     }
 
@@ -4348,7 +4522,110 @@ fn parse_declarations(
         cfg,
         &mut out,
     );
+    collect_configs_macro_function(
+        path,
+        text,
+        tree.root_node(),
+        crate_name,
+        &module,
+        cfg,
+        &mut out,
+    );
+    collect_macro_rules(
+        path,
+        text,
+        tree.root_node(),
+        crate_name,
+        &module,
+        cfg,
+        &mut out,
+    );
     out
+}
+
+/// A named `macro_rules!` declaration. Macro exports live at crate root, even
+/// when written in a module, which is sufficient for definition navigation.
+fn collect_macro_rules(
+    path: &Path,
+    text: &str,
+    root: Node<'_>,
+    crate_name: &str,
+    module: &[String],
+    cfg: &CfgContext,
+    out: &mut Vec<Declaration>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "macro_definition"
+            && !cfg_disabled(node, text, cfg)
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(text.as_bytes()).ok())
+        {
+            let point = node.start_position();
+            out.push(Declaration {
+                name: name.to_owned(),
+                crate_name: crate_name.to_owned(),
+                module: module.to_vec(),
+                visibility: Visibility::Public,
+                kind: ItemKind::Function,
+                path: path.to_path_buf(),
+                line: point.row as u32,
+                column: utf16_column(text, node.start_byte()),
+                scope_depth: 0,
+                signature: format!("macro_rules! {name}"),
+            });
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+}
+
+/// `bylait::core::configs![..]` expands to a public `register` function in
+/// the calling module. The macro is external, so its expansion is unavailable
+/// to the lightweight index; declare its documented generated function at the
+/// invocation so `use super::register` can navigate there.
+fn collect_configs_macro_function(
+    path: &Path,
+    text: &str,
+    root: Node<'_>,
+    crate_name: &str,
+    module: &[String],
+    cfg: &CfgContext,
+    out: &mut Vec<Declaration>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let call = match node.kind() {
+            "expression_statement" => node.named_child(0),
+            _ => None,
+        };
+        if let Some(call) = call.filter(|call| call.kind() == "macro_invocation")
+            && !cfg_disabled(node, text, cfg)
+        {
+            let macro_name = call
+                .child_by_field_name("macro")
+                .and_then(|mac| mac.utf8_text(text.as_bytes()).ok());
+            if macro_name.is_some_and(|name| name == "configs" || name.ends_with("::configs")) {
+                let point = call.start_position();
+                out.push(Declaration {
+                    name: "register".to_owned(),
+                    crate_name: crate_name.to_owned(),
+                    module: module.to_vec(),
+                    visibility: Visibility::Public,
+                    kind: ItemKind::Function,
+                    path: path.to_path_buf(),
+                    line: point.row as u32,
+                    column: utf16_column(text, call.start_byte()),
+                    scope_depth: 0,
+                    signature: "pub fn register(builder: ApplicationBuilder) -> ApplicationBuilder"
+                        .to_owned(),
+                });
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
 }
 
 /// Functions written by an item-level macro call, such as axum's
@@ -6756,6 +7033,16 @@ fn only_printed_after(text: &str, declaration: Node<'_>, name: &str) -> bool {
 /// `owner` replaces `Self` for associated calls (`Coffee::new()`). Generic,
 /// `async` and `impl Trait` signatures give no answer.
 fn rust_return_type_at(text: &str, line: u32, column: u32, owner: Option<&str>) -> Option<String> {
+    rust_return_type_at_with_async(text, line, column, owner, false)
+}
+
+fn rust_return_type_at_with_async(
+    text: &str,
+    line: u32,
+    column: u32,
+    owner: Option<&str>,
+    allow_async: bool,
+) -> Option<String> {
     let tree = parse_tree(text)?;
     let byte = cursor_byte(text, line, column);
     let mut node = tree.root_node().descendant_for_byte_range(byte, byte)?;
@@ -6772,7 +7059,7 @@ fn rust_return_type_at(text: &str, line: u32, column: u32, owner: Option<&str>) 
                 .utf8_text(text.as_bytes())
                 .is_ok_and(|m| m.contains("async"))
     });
-    if asynchronous {
+    if asynchronous && !allow_async {
         return None;
     }
     let written = node
@@ -6878,6 +7165,50 @@ fn named_return_type(text: &str, declaration: &Declaration, owner: Option<&str>)
         .filter_map(|parameter| parameter.trim().split([':', ' ', '=']).next())
         .any(|parameter| parameter == ty);
     (!generic).then_some(ty)
+}
+
+/// The successful value of a written `Result<T, E>` type.
+fn result_success_type(ty: &str) -> Option<String> {
+    let ty = ty.trim();
+    let inner = ty.strip_prefix("Result<")?.strip_suffix('>')?;
+    let mut depth = 0usize;
+    for (index, character) in inner.char_indices() {
+        match character {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => return Some(inner[..index].trim().to_owned()),
+            _ => {}
+        }
+    }
+    (!inner.trim().is_empty()).then(|| inner.trim().to_owned())
+}
+
+/// The struct or enum whose attribute list owns `attribute`. Tree-sitter puts
+/// field attributes below `field_declaration`, outside the struct's direct
+/// child list, so parent walking alone cannot identify their derive macro.
+fn enclosing_derived_item<'a>(root: Node<'a>, attribute: Node<'a>) -> Option<Node<'a>> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "struct_item" | "enum_item")
+            && node.start_byte() <= attribute.start_byte()
+            && attribute.end_byte() <= node.end_byte()
+        {
+            return Some(node);
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    None
+}
+
+/// Item-level attributes are siblings immediately before their struct rather
+/// than part of the struct's byte range.
+fn following_derived_item<'a>(root: Node<'a>, attribute: Node<'a>) -> Option<Node<'a>> {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor).find(|node| {
+        matches!(node.kind(), "struct_item" | "enum_item")
+            && attribute.end_byte() <= node.start_byte()
+    })
 }
 
 fn deepest_call(node: Node<'_>, byte: usize) -> Option<Node<'_>> {
@@ -7855,6 +8186,269 @@ impl Migrator {\n\
     }
 
     #[test]
+    fn definition_resolves_imported_dependency_associated_function() {
+        let root = tempfile::tempdir().unwrap();
+        let dependency = root.path().join("authentication");
+        let app = root.path().join("app");
+        for package in [&dependency, &app] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"authentication\", \"app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dependency.join("Cargo.toml"),
+            "[package]\nname = \"authentication\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dependency.join("src/lib.rs"),
+            "pub struct AuthConfig;\nimpl AuthConfig { pub fn new(value: u8) -> Self { Self } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nauthentication = { path = \"../authentication\" }\n",
+        )
+        .unwrap();
+        let source = "use authentication::{AuthConfig};\nfn config() { AuthConfig::new(1); }\n";
+        let path = app.join("src/lib.rs");
+        std::fs::write(&path, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let targets = definition_at(&mut engine, &path, source, "new(1)");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].path,
+            dependency.join("src/lib.rs").canonicalize().unwrap()
+        );
+        assert_eq!(targets[0].line, 1);
+    }
+
+    #[test]
+    fn definition_resolves_associated_function_through_featured_facade_module() {
+        let root = tempfile::tempdir().unwrap();
+        let authentication = root.path().join("authentication");
+        let bylait = root.path().join("bylait");
+        let app = root.path().join("app");
+        for package in [&authentication, &bylait, &app] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"authentication\", \"bylait\", \"app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            authentication.join("Cargo.toml"),
+            "[package]\nname = \"bylait-authentication\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            authentication.join("src/lib.rs"),
+            "pub struct AuthConfig;\nimpl AuthConfig {\n    pub fn new(value: u8) -> Self { Self }\n    pub fn provider(self) -> Self { self }\n    pub fn driver(self) -> Self { self }\n    pub fn guard(self) -> Self { self }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bylait.join("Cargo.toml"),
+            "[package]\nname = \"bylait\"\nversion = \"0.1.0\"\n[features]\nauthentication = [\"dep:bylait-authentication\"]\n[dependencies]\nbylait-authentication = { path = \"../authentication\", optional = true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bylait.join("src/lib.rs"),
+            "#[cfg(feature = \"authentication\")] pub use bylait_authentication as authentication;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nbylait = { path = \"../bylait\", features = [\"authentication\"] }\n",
+        )
+        .unwrap();
+        let source = "use bylait::authentication::{AuthConfig};\nfn auth() { AuthConfig::new(1).provider().driver().guard(); }\n";
+        let path = app.join("src/config/auth.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let authentication_source = authentication.join("src/lib.rs").canonicalize().unwrap();
+        for (name, line) in [("new", 2), ("provider", 3), ("driver", 4), ("guard", 5)] {
+            let targets = definition_at(&mut engine, &path, source, name);
+            assert_eq!(targets.len(), 1, "{name}: {targets:?}");
+            assert_eq!(
+                targets[0].path, authentication_source,
+                "{name}: {targets:?}"
+            );
+            assert_eq!(targets[0].line, line, "{name}: {targets:?}");
+        }
+    }
+
+    #[test]
+    fn unresolved_scoped_associated_function_does_not_fall_back_by_name() {
+        let path = Path::new("/tmp/unresolved-scoped.rs");
+        let source = "struct Other;\nimpl Other { fn new() -> Self { Self } }\nfn main() { Missing::new(); }\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+
+        assert!(definition_at(&mut engine, path, source, "new()").is_empty());
+    }
+
+    #[test]
+    fn definition_follows_prelude_reexport_to_associated_function_in_stub() {
+        let root = tempfile::tempdir().unwrap();
+        let oikos = root.path().join("oikos");
+        let http = root.path().join("http");
+        let stub = http.join("stubs/kernel.rs");
+        for dir in [&oikos, &http] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+        }
+        std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"oikos\", \"http\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            oikos.join("Cargo.toml"),
+            "[package]\nname = \"oikos\"\nversion = \"0.1.0\"\n[features]\ndefault = []\nhttp = [\"dep:oikos-http\"]\n[dependencies]\noikos-http = { path = \"../http\", optional = true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            oikos.join("src/lib.rs"),
+            "#[cfg(feature = \"http\")] pub use oikos_http as http;\npub mod prelude { #[cfg(feature = \"http\")] pub use crate::http::{HttpKernel, ServeCommand}; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            http.join("Cargo.toml"),
+            "[package]\nname = \"oikos-http\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            http.join("src/lib.rs"),
+            "mod command; mod kernel; pub use command::ServeCommand; pub use kernel::HttpKernel;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            http.join("src/command.rs"),
+            "pub struct ServeCommand; impl ServeCommand { pub fn new(kernel: impl Fn() -> HttpKernel) -> Self { Self } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            http.join("src/kernel.rs"),
+            "pub struct HttpKernel; impl HttpKernel { pub fn new(app: Application) -> Self { Self } } pub struct Application;\n",
+        )
+        .unwrap();
+        let source = "use oikos::prelude::*;\nfn http() -> HttpKernel { HttpKernel::new(Application) }\nfn console() { ServeCommand::new(http); }\n";
+        std::fs::write(&stub, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let stub_alias = root.path().join("linked-kernel.rs");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&stub, &stub_alias).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(&stub, &stub_alias).unwrap();
+        let targets = definition_at(&mut engine, &stub_alias, source, "new(http)");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].path,
+            http.join("src/command.rs").canonicalize().unwrap()
+        );
+        assert_eq!(targets[0].line, 0);
+        let column = source.lines().nth(2).unwrap().find("new").unwrap() as u32;
+        let hover = engine.hover(&stub_alias, source, 2, column).unwrap();
+        assert!(hover.markdown.contains("Fn() -> HttpKernel"));
+        assert!(!hover.markdown.contains("Application"));
+    }
+
+    #[test]
+    fn workspace_stubs_do_not_hide_required_optional_dependency_features() {
+        let root = tempfile::tempdir().unwrap();
+        let dependency = root.path().join("dependency");
+        let app = root.path().join("app");
+        for package in [&dependency, &app] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::create_dir_all(app.join("stubs")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"dependency\", \"app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dependency.join("Cargo.toml"),
+            "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dependency.join("src/lib.rs"), "pub struct Required;\n").unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[features]\nhttp = [\"dep:dependency\"]\n[dependencies]\ndependency = { path = \"../dependency\", optional = true }\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/lib.rs"), "pub fn app() {}\n").unwrap();
+        let stub = app.join("stubs/kernel.rs");
+        let source = "use dependency::Required;\nfn kernel() { Required; }\n";
+        std::fs::write(&stub, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let targets = definition_at(&mut engine, &stub, source, "Required;");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].path,
+            dependency.join("src/lib.rs").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn workspace_root_with_stubs_enables_facade_optional_dependencies() {
+        let root = tempfile::tempdir().unwrap();
+        let oikos = root.path().join("oikos");
+        let http = root.path().join("http");
+        for package in [&oikos, &http] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::create_dir_all(http.join("stubs")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"oikos\", \"http\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            oikos.join("Cargo.toml"),
+            "[package]\nname = \"oikos\"\nversion = \"0.1.0\"\n[features]\ndefault = []\nhttp = [\"dep:oikos-http\"]\n[dependencies]\noikos-http = { path = \"../http\", optional = true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            oikos.join("src/lib.rs"),
+            "#[cfg(feature = \"http\")] pub use oikos_http as http;\npub mod prelude { #[cfg(feature = \"http\")] pub use crate::http::ServeCommand; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            http.join("Cargo.toml"),
+            "[package]\nname = \"oikos-http\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(http.join("src/lib.rs"), "pub struct ServeCommand;\n").unwrap();
+        let stub = http.join("stubs/kernel.rs");
+        let source = "use oikos::prelude::*;\nfn kernel() { ServeCommand; }\n";
+        std::fs::write(&stub, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let targets = definition_at(&mut engine, &stub, source, "ServeCommand;");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].path,
+            http.join("src/lib.rs").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
     fn nested_workspace_apps_are_found_below_examples_but_not_in_target() {
         let root = tempfile::tempdir().unwrap();
         let manifest = "[workspace]\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
@@ -7988,6 +8582,245 @@ impl Migrator {\n\
         assert_eq!((name.len(), name[0].line), (1, 3));
         let build = engine.definition(&path, source, 7, column(7, "build"));
         assert_eq!((build.len(), build[0].line), (1, 3));
+    }
+
+    #[test]
+    fn definition_follows_builder_chain_returning_self() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("src/lib.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let source = "pub struct AuthConfig;\nimpl AuthConfig {\n    pub fn new() -> Self { Self }\n    pub fn provider(self) -> Self { self }\n    pub fn driver(self) -> Self { self }\n    pub fn guard(self) -> Self { self }\n}\nfn auth() { AuthConfig::new().provider().driver().guard(); }\n";
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(&path, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+
+        for (name, line) in [("provider", 3), ("driver", 4), ("guard", 5)] {
+            let targets = definition_at(&mut engine, &path, source, name);
+            assert_eq!(targets.len(), 1, "{name}: {targets:?}");
+            assert_eq!(targets[0].line, line, "{name}: {targets:?}");
+        }
+    }
+
+    #[test]
+    fn definition_follows_generic_builder_chain_returning_self() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("src/lib.rs");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let source = "pub trait Module {}\npub struct ConsoleKernel<M: ?Sized + Module = dyn Module>(std::marker::PhantomData<M>);\nimpl<M: ?Sized + Module> ConsoleKernel<M> {\n    pub fn new() -> Self { unreachable!() }\n    pub fn modules(self) -> Self { self }\n    pub fn command(self) -> Self { self }\n    pub fn default_command(self) -> Self { self }\n}\nfn console() { ConsoleKernel::new().modules().command().default_command(); }\n";
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(&path, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+
+        for (name, line) in [("modules", 4), ("command", 5), ("default_command", 6)] {
+            let offset = source.rfind(&format!(".{name}(")).unwrap() + 1;
+            let prefix = &source[..offset];
+            let targets = engine.definition(
+                &path,
+                source,
+                prefix.lines().count() as u32 - 1,
+                prefix.lines().last().unwrap().len() as u32,
+            );
+            assert_eq!(targets.len(), 1, "{name}: {targets:?}");
+            assert_eq!(targets[0].line, line, "{name}: {targets:?}");
+        }
+    }
+
+    #[test]
+    fn definition_follows_globbed_reexported_generic_builder_chain() {
+        let root = tempfile::tempdir().unwrap();
+        let core = root.path().join("core");
+        let bylait = root.path().join("bylait");
+        let app = root.path().join("app");
+        for package in [&core, &bylait, &app] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"core\", \"bylait\"]\n[workspace.dependencies]\nbylait-core = { path = \"core\", version = \"0.1.0\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core.join("Cargo.toml"),
+            "[package]\nname = \"bylait-core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core.join("src/lib.rs"),
+            "pub trait Module {}\npub struct Application;\npub trait Command {}\npub struct ConsoleKernel<M: ?Sized + Module = dyn Module>(std::marker::PhantomData<M>);\nimpl<M: ?Sized + Module> ConsoleKernel<M> {\n    pub fn new(app: Application) -> Self { unreachable!() }\n    pub fn modules(self, modules: impl IntoIterator<Item = Box<M>>) -> Self { self }\n    pub fn command(self, command: impl Command) -> Self { self }\n    pub fn default_command(self, name: &'static str) -> Self { self }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bylait.join("Cargo.toml"),
+            "[package]\nname = \"bylait\"\nversion = \"0.1.0\"\n[dependencies]\nbylait-core = { workspace = true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bylait.join("src/lib.rs"),
+            "pub use bylait_core as core;\npub mod prelude { pub use crate::core::{Application, Command, ConsoleKernel, Module}; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nbylait = { path = \"../bylait\" }\n",
+        )
+        .unwrap();
+        let source = "use bylait::prelude::*;\npub mod modules {}\nfn console(app: Application) { ConsoleKernel::new(app).modules(Vec::<Box<dyn Module>>::new()).command(todo!()).default_command(\"serve\"); }\n";
+        let path = app.join("src/kernel.rs");
+        std::fs::write(&path, source).unwrap();
+        let mut engine = RustEngine::pending(&app);
+        engine.install(RustEngine::build(&app));
+        let core_source = core.join("src/lib.rs").canonicalize().unwrap();
+
+        for (name, line) in [("modules", 6), ("command", 7), ("default_command", 8)] {
+            let offset = source.rfind(&format!(".{name}(")).unwrap() + 1;
+            let prefix = &source[..offset];
+            let targets = engine.definition(
+                &path,
+                source,
+                prefix.lines().count() as u32 - 1,
+                prefix.lines().last().unwrap().len() as u32,
+            );
+            assert_eq!(targets.len(), 1, "{name}: {targets:?}");
+            assert_eq!(targets[0].path, core_source, "{name}: {targets:?}");
+            assert_eq!(targets[0].line, line, "{name}: {targets:?}");
+        }
+    }
+
+    #[test]
+    fn definition_resolves_register_generated_by_configs_macro() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("src/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let module = config.join("mod.rs");
+        let app = config.join("app.rs");
+        let library = root.path().join("src/lib.rs");
+        std::fs::write(
+            &library,
+            "#[macro_export]\nmacro_rules! configs { () => {}; }\npub mod config;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &module,
+            "bylait::core::configs![\n    database::database,\n];\n",
+        )
+        .unwrap();
+        let source = "use super::register;\npub fn build() { register(); }\n";
+        std::fs::write(&app, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+
+        let targets = definition_at(&mut engine, &app, source, "register()");
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(targets[0].path, library.canonicalize().unwrap());
+        assert_eq!(targets[0].line, 1);
+    }
+
+    #[test]
+    fn definition_resolves_reexported_configs_macro() {
+        let root = tempfile::tempdir().unwrap();
+        let core = root.path().join("core");
+        let bylait = root.path().join("bylait");
+        let app = root.path().join("app");
+        for package in [&core, &bylait, &app] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"core\", \"bylait\"]\n[workspace.dependencies]\nbylait-core = { path = \"core\", version = \"0.1.0\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core.join("Cargo.toml"),
+            "[package]\nname = \"bylait-core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core.join("src/lib.rs"),
+            "#[macro_export]\nmacro_rules! configs { () => {}; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bylait.join("Cargo.toml"),
+            "[package]\nname = \"bylait\"\nversion = \"0.1.0\"\n[dependencies]\nbylait-core = { workspace = true }\n",
+        )
+        .unwrap();
+        std::fs::write(bylait.join("src/lib.rs"), "pub use bylait_core as core;\n").unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nbylait = { path = \"../bylait\" }\n",
+        )
+        .unwrap();
+        let source = "bylait::core::configs![];\n";
+        let path = app.join("src/lib.rs");
+        std::fs::write(&path, source).unwrap();
+        let mut engine = RustEngine::pending(&app);
+        engine.install(RustEngine::build(&app));
+
+        let targets = definition_at(&mut engine, &path, source, "configs");
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(
+            targets[0].path,
+            core.join("src/lib.rs").canonicalize().unwrap()
+        );
+        assert_eq!(targets[0].line, 1);
+    }
+
+    #[test]
+    fn definition_resolves_model_helper_attributes_to_model_derive() {
+        let root = tempfile::tempdir().unwrap();
+        let derive = root.path().join("database-derive");
+        let app = root.path().join("app");
+        for package in [&derive, &app] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"database-derive\", \"app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            derive.join("Cargo.toml"),
+            "[package]\nname = \"bylait-database-derive\"\nversion = \"0.1.0\"\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            derive.join("src/lib.rs"),
+            "#[proc_macro_derive(Model, attributes(model))]\npub fn derive_model(_: proc_macro::TokenStream) -> proc_macro::TokenStream { panic!() }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nbylait-database-derive = { path = \"../database-derive\" }\n",
+        )
+        .unwrap();
+        let source = "#[derive(bylait_database_derive::Model)]\n#[model(table = \"users\")]\nstruct User {\n    #[model(required)]\n    email: String,\n}\n";
+        let path = app.join("src/lib.rs");
+        std::fs::write(&path, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let derive_source = derive.join("src/lib.rs").canonicalize().unwrap();
+
+        for attribute in ["model(table", "model(required"] {
+            let targets = definition_at(&mut engine, &path, source, attribute);
+            assert_eq!(targets.len(), 1, "{attribute}: {targets:?}");
+            assert_eq!(targets[0].path, derive_source, "{attribute}: {targets:?}");
+            assert_eq!(targets[0].line, 1, "{attribute}: {targets:?}");
+        }
     }
 
     #[test]
@@ -8134,6 +8967,7 @@ impl Migrator {\n\
         engine.install(Built::default());
 
         for target in [
+            Vec::<&str>::new(),
             vec!["crate"],
             vec!["self"],
             vec!["super"],
@@ -8256,6 +9090,22 @@ impl Migrator {\n\
         assert_eq!(
             found.iter().find(|hint| hint.line == 5).unwrap().column as usize,
             line.find(" =").unwrap()
+        );
+    }
+
+    #[test]
+    fn let_type_hint_unwraps_awaited_result_builder_call() {
+        let path = Path::new("/tmp/awaited-builder.rs");
+        let source = "struct Application;\ntype Result<T> = std::result::Result<T, String>;\nstruct Builder;\nfn builder() -> Builder { Builder }\nimpl Builder { fn name(self) -> Self { self } async fn build(self) -> Result<Application> { todo!() } }\nasync fn main() -> Result<(), String> {\n    let app = builder().name().build().await?;\n    Ok(())\n}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+
+        let hints = engine.parameter_hints(path, source, 0, 6);
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.line == 6 && hint.label == ": Application"),
+            "{hints:?}"
         );
     }
 
