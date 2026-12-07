@@ -177,17 +177,28 @@ final class DiskChangeTests: XCTestCase {
     func testTheWatcherReloadsOpenFiles() throws {
         let c = makeController()
         defer { c.window?.orderOut(nil) }
+        // The watcher starts after AppKit presents the window, and FSEvents
+        // needs a moment to go live, so a single early write can be missed.
+        let ready = expectation(description: "file index")
+        c.onFileFinderReady = { ready.fulfill() }
         try c.openWorkspace(at: root)
+        wait(for: [ready], timeout: 30)
+        c.onFileFinderReady = nil
         try c.openFile(at: file("a.txt"))
-        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
-        let applied = expectation(description: "watcher batch")
-        applied.assertForOverFulfill = false
+        var applied = false
         c.onWorkspaceChangesApplied = { batch in
-            if batch.rescan || batch.paths.contains("a.txt") { applied.fulfill() }
+            if batch.rescan || batch.paths.contains("a.txt") { applied = true }
         }
-        try writeExternally("a.txt", "from the watcher\n")
-        wait(for: [applied], timeout: 30)
+        let deadline = Date().addingTimeInterval(30)
+        while !applied, Date() < deadline {
+            try writeExternally("a.txt", "from the watcher\n")
+            let retry = Date().addingTimeInterval(2)
+            while !applied, Date() < retry {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            }
+        }
         c.onWorkspaceChangesApplied = nil
+        XCTAssertTrue(applied, "no watcher batch for a.txt")
         XCTAssertEqual(text(c.editorView.document), "from the watcher\n")
     }
 }
