@@ -1893,9 +1893,11 @@ impl RustEngine {
                 .into_iter()
                 .filter(|item| item.kind == ItemKind::Function)
                 .collect();
-            return (functions.len() == 1)
-                .then_some(functions)
-                .unwrap_or_default();
+            return if functions.len() == 1 {
+                functions
+            } else {
+                Vec::new()
+            };
         }
         if let Some((_, text)) = self.document(path)
             && let Some(local) = local_declaration(path, text, name, at)
