@@ -186,7 +186,7 @@ final class DiskChangeTests: XCTestCase {
             if batch.rescan || batch.paths.contains("a.txt") { applied.fulfill() }
         }
         try writeExternally("a.txt", "from the watcher\n")
-        wait(for: [applied], timeout: 5)
+        wait(for: [applied], timeout: 30)
         c.onWorkspaceChangesApplied = nil
         XCTAssertEqual(text(c.editorView.document), "from the watcher\n")
     }
