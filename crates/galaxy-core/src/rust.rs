@@ -67,6 +67,7 @@ enum Visibility {
 struct CargoDependency {
     name: String,
     package: String,
+    version: Option<String>,
     path: Option<PathBuf>,
     git: bool,
     optional: bool,
@@ -84,6 +85,7 @@ struct CargoTarget {
 #[derive(Debug, Clone)]
 struct CargoPackage {
     name: String,
+    lib_name: Option<String>,
     root: PathBuf,
     targets: Vec<CargoTarget>,
     dependencies: Vec<CargoDependency>,
@@ -816,8 +818,15 @@ impl RustEngine {
             if !package.indexed {
                 continue;
             }
+            // Every test and example file is its own target with `tests/` or
+            // `examples/` as source root. Targets of one package share the
+            // crate name and features, so walk each folder once.
+            let mut walked = HashSet::new();
             for target in &package.targets {
                 let source_root = &target.source_root;
+                if !walked.insert(source_root.clone()) {
+                    continue;
+                }
                 let mut walker = WalkBuilder::new(source_root);
                 walker
                     .hidden(false)
@@ -845,8 +854,12 @@ impl RustEngine {
                 }
             }
         }
+        let walked: HashSet<PathBuf> = candidates
+            .iter()
+            .map(|candidate| candidate.0.clone())
+            .collect();
         for path in module_graph.identities.keys() {
-            if candidates.iter().any(|candidate| candidate.0 == *path) {
+            if walked.contains(path) {
                 continue;
             }
             if let Some(package) = packages
@@ -1490,6 +1503,13 @@ impl RustEngine {
                 column: declaration.column,
             }];
         }
+        if let Some(declaration) = std_derive_declaration(text, byte, &name) {
+            return vec![Target {
+                path: declaration.path,
+                line: declaration.line,
+                column: declaration.column,
+            }];
+        }
         self.resolve(path, &name, cursor_byte(text, line, column))
             .into_iter()
             .map(|item| {
@@ -2051,6 +2071,16 @@ impl RustEngine {
         parent: &[String],
         segment: &str,
     ) -> Option<(String, Vec<String>)> {
+        // `pub mod middleware;` next to `pub use macros::middleware;` puts a
+        // module and a macro under one name. A path segment names the module.
+        if self.declarations_named(segment).iter().any(|item| {
+            item.crate_name == crate_name
+                && item.module == parent
+                && item.kind == ItemKind::Class
+                && is_module_signature(&item.signature)
+        }) {
+            return None;
+        }
         for (binding_path, bindings) in &self.uses {
             if self.crate_for(binding_path) != crate_name {
                 continue;
@@ -2435,7 +2465,7 @@ impl RustEngine {
             let root = if item.crate_name == current_crate {
                 "crate".to_owned()
             } else {
-                item.crate_name.replace('-', "_")
+                crate_path_root(&item.crate_name)
             };
             if !root.is_empty() {
                 let mut segments = vec![root];
@@ -2674,12 +2704,22 @@ impl RustEngine {
             .filter(|item| {
                 item.crate_name == crate_name
                     && item.module == module
+                    && !self.outside_library_target(path, item)
                     && self.module_accessible_from(path, &crate_name, &module)
                     && self.accessible_from(path, item)
             })
             .collect();
         if matches.len() == 1 {
             return matches;
+        }
+        // `macro_rules! abort` and `fn abort` can share a module. A path
+        // outside a macro invocation names the function.
+        let items: Vec<_> = matches
+            .iter()
+            .filter(|item| !item.signature.starts_with("macro_rules!"))
+            .collect();
+        if let [item] = items.as_slice() {
+            return vec![(*item).clone()];
         }
         let key = (crate_name.clone(), module.clone(), (*name).clone());
         if !seen.insert(key) {
@@ -2746,6 +2786,35 @@ impl RustEngine {
             .filter(|item| accessible(item))
             .cloned()
             .collect()
+    }
+
+    /// Every target of a package shares the package's crate name, so a
+    /// `mod time;` in `tests/` looks like `time` in the library, and an app
+    /// named like its dependency shares the crate name too. Compare package
+    /// roots instead: code in another package can only reach the library
+    /// target.
+    fn outside_library_target(&self, from: &Path, item: &Declaration) -> bool {
+        let owner = |path: &Path| {
+            let path = self.canonical(path);
+            self.packages
+                .iter()
+                .filter(|package| path.starts_with(&package.root))
+                .max_by_key(|package| package.root.components().count())
+        };
+        let (Some(from_package), Some(item_package)) = (owner(from), owner(&item.path)) else {
+            return false;
+        };
+        if from_package.root == item_package.root {
+            return false;
+        }
+        let Some(library) = item_package
+            .targets
+            .iter()
+            .find(|target| target.root.file_name().is_some_and(|file| file == "lib.rs"))
+        else {
+            return false;
+        };
+        !self.canonical(&item.path).starts_with(&library.source_root)
     }
 
     fn module_target(&self, path: &Path, target: &[String]) -> Vec<String> {
@@ -2884,6 +2953,13 @@ impl RustEngine {
             .dependencies
             .iter()
             .find(|dependency| dependency.name == name)
+            .or_else(|| {
+                package.dependencies.iter().find(|dependency| {
+                    self.packages.iter().any(|known| {
+                        known.name == dependency.package && known.lib_name.as_deref() == Some(name)
+                    })
+                })
+            })
             .cloned()
     }
 
@@ -2922,6 +2998,7 @@ impl RustEngine {
                         && item.name == *name
                         && item.crate_name == crate_name
                         && item.module == parent
+                        && !self.outside_library_target(path, item)
                 })
                 .all(|item| self.accessible_from(path, item))
         })
@@ -3189,6 +3266,7 @@ fn cargo_packages(root: &Path) -> Vec<CargoPackage> {
     let Ok(contents) = std::fs::read_to_string(&manifest) else {
         return vec![cargo_package(root).unwrap_or_else(|| CargoPackage {
             name: String::new(),
+            lib_name: None,
             root: root.to_path_buf(),
             targets: vec![CargoTarget {
                 name: String::new(),
@@ -3300,27 +3378,110 @@ fn cargo_packages(root: &Path) -> Vec<CargoPackage> {
             }
         }
     }
+    let local = packages.len();
     for package in cached {
         if !packages.iter().any(|known| known.root == package.root) {
             packages.push(package);
         }
     }
+    separate_shadowed_dependencies(&mut packages, local);
     packages.sort_by(|left, right| left.root.cmp(&right.root));
     packages
 }
 
+/// Separates a registry or git crate's identity from the name it appears under in paths.
+const DEPENDENCY_IDENTITY_SEPARATOR: char = '#';
+
+/// A registry or git dependency can share its package name with a package of
+/// the opened project. For example, the `laravel-rust` app depends on the
+/// `laravel-rust` framework. Crates are identified by package name, so give
+/// such a dependency its own identity and point the packages that depend on
+/// it at that identity. `packages[..local]` are the project's own packages.
+fn separate_shadowed_dependencies(packages: &mut [CargoPackage], local: usize) {
+    for index in local..packages.len() {
+        let name = packages[index].name.clone();
+        if !packages[..local].iter().any(|known| known.name == name) {
+            continue;
+        }
+        let identity = format!("{name}{DEPENDENCY_IDENTITY_SEPARATOR}dependency");
+        packages[index].name = identity.clone();
+        for target in &mut packages[index].targets {
+            target.name = identity.clone();
+        }
+        for (other, package) in packages.iter_mut().enumerate() {
+            if other == index {
+                continue;
+            }
+            for dependency in &mut package.dependencies {
+                if dependency.path.is_none() && dependency.package == name {
+                    dependency.package = identity.clone();
+                }
+            }
+        }
+    }
+}
+
+/// True for the first line of a `mod` item, such as `pub(crate) mod http;`.
+fn is_module_signature(signature: &str) -> bool {
+    signature
+        .split_whitespace()
+        .take_while(|word| *word != "{")
+        .any(|word| word == "mod")
+}
+
+/// The crate name a `use` path starts with for a crate identity.
+fn crate_path_root(crate_name: &str) -> String {
+    crate_name
+        .split(DEPENDENCY_IDENTITY_SEPARATOR)
+        .next()
+        .unwrap_or(crate_name)
+        .replace('-', "_")
+}
+
 const MAX_REEXPORTED_PACKAGES: usize = 64;
+
+const MAX_REEXPORT_SCAN_FILES: usize = 600;
+
+fn rust_files_under(directory: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 8 || out.len() >= MAX_REEXPORT_SCAN_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files_under(&path, out, depth + 1);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path);
+        }
+    }
+}
 
 /// Registry dependencies that `package` re-exports with a top-level
 /// `pub use dependency...;` in one of its target roots.
 fn reexported_dependencies(package: &CargoPackage) -> Vec<CargoDependency> {
     let mut names = HashSet::new();
+    let mut files: Vec<PathBuf> = package
+        .targets
+        .iter()
+        .map(|target| target.root.clone())
+        .collect();
+    // `pub use jiff::{..}` usually sits in a submodule such as `time/mod.rs`.
     for target in &package.targets {
-        let Ok(source) = std::fs::read_to_string(&target.root) else {
+        if target.root.file_name().is_some_and(|file| file == "lib.rs") {
+            rust_files_under(&target.source_root, &mut files, 0);
+        }
+    }
+    files.sort();
+    files.dedup();
+    for file in files {
+        let Ok(source) = std::fs::read_to_string(&file) else {
             continue;
         };
         for line in source.lines() {
-            let Some(rest) = line.strip_prefix("pub use ") else {
+            let Some(rest) = line.trim_start().strip_prefix("pub use ") else {
                 continue;
             };
             let name: String = rest.chars().take_while(|c| is_ident(*c)).collect();
@@ -3367,8 +3528,12 @@ fn cargo_package_with_requested(
     };
     let features = cargo_features(&contents);
     let selected_features = selected_features(&default_features, &features, &requested_features);
+    let lib_name = toml_section_value(&contents, "lib", "name")
+        .map(|lib| lib.replace('-', "_"))
+        .filter(|lib| *lib != name);
     Some(CargoPackage {
         name,
+        lib_name,
         root: root.clone(),
         targets,
         dependencies: cargo_dependencies(&root, &contents, &selected_features, &features),
@@ -3439,6 +3604,7 @@ fn cargo_dependencies(
         let dependency = CargoDependency {
             name: name.replace('-', "_"),
             package,
+            version: version.clone(),
             path: path.map(|path| dependency_root.join(path)),
             git: git.is_some(),
             optional,
@@ -3594,16 +3760,30 @@ fn target_section_matches(section: &str) -> bool {
 fn cargo_features(contents: &str) -> HashMap<String, Vec<String>> {
     let mut features = HashMap::new();
     let mut section = "";
-    for line in contents.lines() {
+    let mut lines = contents.lines();
+    while let Some(line) = lines.next() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') && line.ends_with(']') {
             section = line.trim_matches(&['[', ']'][..]);
         } else if section == "features"
             && let Some((name, value)) = line.split_once('=')
         {
+            // Feature lists are usually written one entry per line, so keep
+            // reading until the array closes.
+            let mut value = value.to_owned();
+            while value.contains('[') && !value.contains(']') {
+                let Some(next) = lines.next() else {
+                    break;
+                };
+                value.push(' ');
+                value.push_str(next.split('#').next().unwrap_or("").trim());
+            }
             features.insert(
                 name.trim().to_owned(),
-                toml_strings(value).into_iter().map(str::to_owned).collect(),
+                toml_strings(&value)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
             );
         }
     }
@@ -3801,21 +3981,66 @@ fn cargo_lock_packages(root: &Path) -> Vec<LockedPackage> {
     packages
 }
 
+/// Cargo's default (caret) requirement for plain versions like `1.0.0`, `1`
+/// or `^0.2`. Operators this does not model accept every version.
+fn version_satisfies(version: &str, requirement: &str) -> bool {
+    let requirement = requirement.trim();
+    let requirement = requirement.strip_prefix('^').unwrap_or(requirement);
+    if !requirement.starts_with(|c: char| c.is_ascii_digit()) {
+        return true;
+    }
+    let parse = |text: &str| -> Vec<u64> {
+        text.split(['.', '-', '+'])
+            .map_while(|part| part.parse().ok())
+            .collect()
+    };
+    let wanted = parse(requirement);
+    let found = parse(version);
+    let Some(&major) = wanted.first() else {
+        return true;
+    };
+    if found.first() != Some(&major) {
+        return false;
+    }
+    if major > 0 {
+        return true;
+    }
+    match wanted.get(1) {
+        Some(&minor) => found.get(1) == Some(&minor),
+        None => true,
+    }
+}
+
 fn cached_package(dependency: &CargoDependency, locked: &[LockedPackage]) -> Option<CargoPackage> {
-    let package = locked.iter().find(|package| {
-        package.name.replace('-', "_") == dependency.package
-            && if dependency.git {
-                package
-                    .source
-                    .as_deref()
-                    .is_some_and(|source| source.starts_with("git+"))
-            } else {
-                package
-                    .source
-                    .as_deref()
-                    .is_some_and(|source| source.starts_with("registry+"))
-            }
-    })?;
+    let candidates: Vec<_> = locked
+        .iter()
+        .filter(|package| {
+            package.name.replace('-', "_") == dependency.package
+                && if dependency.git {
+                    package
+                        .source
+                        .as_deref()
+                        .is_some_and(|source| source.starts_with("git+"))
+                } else {
+                    package
+                        .source
+                        .as_deref()
+                        .is_some_and(|source| source.starts_with("registry+"))
+                }
+        })
+        .collect();
+    // A lockfile can hold several versions of one crate (`jiff 0.2` and
+    // `jiff 1.1`). Prefer the one the requirement accepts.
+    let package = candidates
+        .iter()
+        .find(|package| {
+            dependency
+                .version
+                .as_deref()
+                .is_some_and(|requirement| version_satisfies(&package.version, requirement))
+        })
+        .or(candidates.first())
+        .copied()?;
     let root = if dependency.git {
         git_checkout_package(&package.name, &package.version)?
     } else {
@@ -3827,7 +4052,11 @@ fn cached_package(dependency: &CargoDependency, locked: &[LockedPackage]) -> Opt
     {
         return None;
     }
-    let mut cached = cargo_package(&root)?;
+    let mut requested = dependency.features.clone();
+    if !dependency.default_features {
+        requested.insert(NO_DEFAULT_FEATURES.to_owned());
+    }
+    let mut cached = cargo_package_with_requested(&root, requested)?;
     cached.indexed = true;
     Some(cached)
 }
@@ -4665,6 +4894,11 @@ fn collect_macro_functions(
         if call.kind() != "macro_invocation" || cfg_disabled(item, text, cfg) {
             continue;
         }
+        if let Some(declaration) = declared_function_in_macro(path, text, call, crate_name, module)
+        {
+            out.push(declaration);
+            continue;
+        }
         let Some(mac) = call
             .child_by_field_name("macro")
             .filter(|mac| mac.kind() == "identifier")
@@ -4715,6 +4949,47 @@ fn collect_macro_functions(
             signature,
         });
     }
+}
+
+/// Defines the function named right after the leading `fn`. The macro body is
+/// not available, so only the name and its position are known.
+fn declared_function_in_macro(
+    path: &Path,
+    text: &str,
+    call: Node<'_>,
+    crate_name: &str,
+    module: &[String],
+) -> Option<Declaration> {
+    let tokens = {
+        let mut cursor = call.walk();
+        call.named_children(&mut cursor)
+            .find(|child| child.kind() == "token_tree")?
+    };
+    let inner = tokens.utf8_text(text.as_bytes()).ok()?.strip_prefix('(')?;
+    let after_fn = inner.trim_start().strip_prefix("fn")?;
+    let spaced = after_fn.trim_start();
+    if spaced.len() == after_fn.len() {
+        return None;
+    }
+    let length = spaced.find(|c: char| !is_ident(c)).unwrap_or(spaced.len());
+    let name = &spaced[..length];
+    if name.is_empty() || !spaced[length..].trim_start().starts_with('=') {
+        return None;
+    }
+    let start = tokens.end_byte() - spaced.len();
+    let row = text[..start].matches('\n').count() as u32;
+    Some(Declaration {
+        name: name.to_owned(),
+        crate_name: crate_name.to_owned(),
+        module: module.to_vec(),
+        visibility: item_visibility("", module),
+        kind: ItemKind::Function,
+        path: path.to_path_buf(),
+        line: row,
+        column: utf16_column(text, start),
+        scope_depth: 0,
+        signature: format!("fn {name}()"),
+    })
 }
 
 /// `("$name", "pub fn $name<H>(handler: H) -> MethodRouter")` for the
@@ -6276,6 +6551,50 @@ fn std_type_target(path: &Path, ty: &str, line: usize, signature: &str) -> Decla
         scope_depth: 0,
         signature: signature.to_owned(),
     }
+}
+
+/// `#[derive(Clone, PartialEq)]` names traits from `core`. The cursor must be
+/// inside a `derive(...)` list, so an unrelated `Clone` elsewhere still goes
+/// through normal resolution.
+fn std_derive_declaration(text: &str, at: usize, name: &str) -> Option<Declaration> {
+    let relative = match name {
+        "Clone" => "core/src/clone.rs",
+        "Copy" => "core/src/marker.rs",
+        "Debug" => "core/src/fmt/mod.rs",
+        "Default" => "core/src/default.rs",
+        "Hash" => "core/src/hash/mod.rs",
+        "PartialEq" | "Eq" | "PartialOrd" | "Ord" => "core/src/cmp.rs",
+        _ => return None,
+    };
+    let tree = parse_tree(text)?;
+    let mut node = tree.root_node().descendant_for_byte_range(at, at)?;
+    while node.kind() != "attribute_item" {
+        node = node.parent()?;
+    }
+    let attribute = node.named_child(0)?;
+    if attribute.named_child(0)?.utf8_text(text.as_bytes()).ok()? != "derive" {
+        return None;
+    }
+    let path = rust_source_file(relative)?;
+    let source = std::fs::read_to_string(&path).ok()?;
+    // Recent std writes `pub const trait Clone`, which older grammars do not
+    // parse, so find the declaration line in the text.
+    source.lines().enumerate().find_map(|(line, signature)| {
+        let mut words = signature.split_whitespace().peekable();
+        if words.next() != Some("pub") {
+            return None;
+        }
+        while words
+            .next_if(|word| matches!(*word, "const" | "unsafe" | "auto"))
+            .is_some()
+        {}
+        if words.next() != Some("trait") {
+            return None;
+        }
+        let declared = words.next()?;
+        let declared = declared.split(['<', ':', '{']).next()?;
+        (declared == name).then(|| std_type_target(&path, name, line, signature))
+    })
 }
 
 fn std_type_source(ty: &str) -> Option<PathBuf> {
@@ -8415,6 +8734,119 @@ impl Migrator {\n\
     }
 
     #[test]
+    fn registry_dependency_named_like_the_app_gets_its_own_crate() {
+        let package = |name: &str, root: &str, dependencies: Vec<CargoDependency>| CargoPackage {
+            name: name.into(),
+            lib_name: None,
+            root: PathBuf::from(root),
+            targets: vec![CargoTarget {
+                name: name.into(),
+                source_root: PathBuf::from(root).join("src"),
+                root: PathBuf::from(root).join("src/lib.rs"),
+            }],
+            dependencies,
+            selected_features: HashSet::new(),
+            indexed: true,
+        };
+        let dependency = CargoDependency {
+            name: "laravel_rust".into(),
+            package: "laravel_rust".into(),
+            version: Some("0.2".into()),
+            path: None,
+            git: false,
+            optional: false,
+            default_features: true,
+            features: HashSet::new(),
+        };
+        let mut packages = vec![
+            package("laravel_rust", "/app", vec![dependency]),
+            package("laravel_rust", "/registry/laravel-rust-0.2.0", Vec::new()),
+        ];
+        separate_shadowed_dependencies(&mut packages, 1);
+        assert_eq!(packages[0].name, "laravel_rust");
+        assert_eq!(packages[0].dependencies[0].package, packages[1].name);
+        assert_ne!(packages[1].name, "laravel_rust");
+        assert_eq!(packages[1].targets[0].name, packages[1].name);
+        assert_eq!(crate_path_root(&packages[1].name), "laravel_rust");
+    }
+
+    #[test]
+    fn definition_prefers_modules_and_functions_over_same_named_macros() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\"]\n",
+        )
+        .unwrap();
+        let app = root.path().join("app");
+        let framework = root.path().join("framework");
+        let macros = root.path().join("macros");
+        for package in [&app, &framework, &macros] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::create_dir_all(framework.join("src/http")).unwrap();
+        std::fs::create_dir_all(framework.join("tests")).unwrap();
+        std::fs::write(
+            macros.join("Cargo.toml"),
+            "[package]\nname = \"macros\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(macros.join("src/lib.rs"), "pub fn middleware() {}\n").unwrap();
+        std::fs::write(
+            framework.join("Cargo.toml"),
+            "[package]\nname = \"framework\"\nversion = \"0.1.0\"\n[dependencies]\nmacros = { path = \"../macros\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            framework.join("src/lib.rs"),
+            "pub mod http;\n#[macro_export]\nmacro_rules! abort { ($status:expr) => {}; }\npub fn abort(status: u16) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            framework.join("src/http.rs"),
+            "pub mod middleware;\npub use macros::middleware;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            framework.join("src/http/middleware.rs"),
+            "pub struct PreventRequestForgery;\n",
+        )
+        .unwrap();
+        // A private `mod http` in an integration test must not hide the
+        // library's public `http` module.
+        std::fs::write(framework.join("tests/suite.rs"), "mod http;\n").unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nframework = { path = \"../framework\" }\n",
+        )
+        .unwrap();
+        let source = "use framework::http::middleware::PreventRequestForgery;\nfn main() {\n    framework::abort(404);\n}\n";
+        let path = app.join("src/main.rs");
+        std::fs::write(&path, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+
+        let forgery = definition_at(&mut engine, &path, source, "PreventRequestForgery;");
+        assert_eq!(forgery.len(), 1, "{forgery:?}");
+        assert_eq!(
+            forgery[0].path,
+            framework
+                .join("src/http/middleware.rs")
+                .canonicalize()
+                .unwrap()
+        );
+        let module = definition_at(&mut engine, &path, source, "middleware::");
+        assert_eq!(module.len(), 1, "{module:?}");
+        assert_eq!(
+            (module[0].path.clone(), module[0].line),
+            (framework.join("src/http.rs").canonicalize().unwrap(), 0)
+        );
+        let abort = definition_at(&mut engine, &path, source, "abort(404)");
+        assert_eq!(abort.len(), 1, "{abort:?}");
+        assert_eq!(abort[0].line, 3);
+    }
+
+    #[test]
     fn workspace_root_with_stubs_enables_facade_optional_dependencies() {
         let root = tempfile::tempdir().unwrap();
         let oikos = root.path().join("oikos");
@@ -8911,6 +9343,7 @@ impl Migrator {\n\
         let dependency = |name: &str| CargoDependency {
             name: name.into(),
             package: name.into(),
+            version: None,
             path: None,
             git: false,
             optional: false,
@@ -8919,6 +9352,7 @@ impl Migrator {\n\
         };
         let package = CargoPackage {
             name: "host".into(),
+            lib_name: None,
             root: root.path().to_path_buf(),
             targets: vec![CargoTarget {
                 name: "host".into(),
@@ -9471,6 +9905,284 @@ impl Migrator {\n\
         assert_eq!(function.len(), 1, "{function:?}");
         assert_eq!(function[0].path, kernel.canonicalize().unwrap());
         assert_eq!(function[0].line, 0);
+    }
+
+    #[test]
+    fn dependency_root_resolves_through_renamed_lib_target() {
+        let root = tempfile::tempdir().unwrap();
+        for package in ["app", "framework"] {
+            std::fs::create_dir_all(root.path().join(package).join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("app/Cargo.toml"),
+            "[workspace]\n[package]\nname = \"app\"\n[dependencies]\nlaravel-rust = { path = \"../framework\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("framework/Cargo.toml"),
+            "[package]\nname = \"laravel-rust\"\n[lib]\nname = \"laravel\"\npath = \"src/lib.rs\"\n",
+        )
+        .unwrap();
+        let lib = root.path().join("framework/src/lib.rs");
+        std::fs::write(&lib, "pub mod prelude {}\n").unwrap();
+        let app = root.path().join("app/src/lib.rs");
+        let source = "use laravel::prelude::*;\n";
+        std::fs::write(&app, source).unwrap();
+
+        let mut engine = RustEngine::pending(&root.path().join("app"));
+        engine.install(RustEngine::build(&root.path().join("app")));
+        let definitions = engine.definition(&app, source, 0, 5);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert_eq!(
+            definitions[0].path.canonicalize().unwrap(),
+            lib.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn proc_macro_declared_function_resolves_and_is_not_reported() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let app = root.path().join("src/lib.rs");
+        let source = "laravel::db::migrations!(fn migrations = \"database/migrations\");\n\npub fn configure() {\n    with(migrations());\n}\n";
+        std::fs::write(&app, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let definitions = engine.definition(&app, source, 3, 11);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert_eq!(definitions[0].line, 0);
+        assert_eq!(definitions[0].column, 28);
+        let diagnostics = engine.diagnostics(&app, source);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|problem| !problem.message.contains("migrations")),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn tmp_warm_profile() {
+        use std::time::Instant;
+        let root = std::path::PathBuf::from(std::env::var("HOME").unwrap())
+            .join(".Aplikasi/Laravel/laravel-rust");
+        let mut cache = RustIndexCache::default();
+        let t = Instant::now();
+        let cold = RustEngine::build_with_cache(&root, &mut cache);
+        eprintln!(
+            "PHASE cold_build {:?} files={} decls={}",
+            t.elapsed(),
+            cold.files.len(),
+            cold.declarations.len()
+        );
+        let t = Instant::now();
+        let warm = RustEngine::build_with_cache(&root, &mut cache);
+        eprintln!(
+            "PHASE warm_build {:?} files={} decls={}",
+            t.elapsed(),
+            warm.files.len(),
+            warm.declarations.len()
+        );
+        let packages = cargo_packages(&root);
+        let targets: usize = packages.iter().map(|p| p.targets.len()).sum();
+        let roots: HashSet<_> = packages
+            .iter()
+            .flat_map(|p| p.targets.iter().map(|t| t.source_root.clone()))
+            .collect();
+        eprintln!(
+            "COUNT targets={targets} distinct_source_roots={}",
+            roots.len()
+        );
+        let mut fc = FileCache {
+            previous: std::mem::take(&mut cache.files),
+            next: HashMap::new(),
+        };
+        let t = Instant::now();
+        let graph = static_module_graph(&packages, &mut fc);
+        eprintln!(
+            "PHASE warm_module_graph {:?} files={}",
+            t.elapsed(),
+            graph.identities.len()
+        );
+        let t = Instant::now();
+        let mut walked = 0usize;
+        for package in packages.iter().filter(|p| p.indexed) {
+            for target in &package.targets {
+                let mut walker = WalkBuilder::new(&target.source_root);
+                walker
+                    .hidden(false)
+                    .git_ignore(true)
+                    .git_global(true)
+                    .parents(true);
+                walked += walker.build().flatten().count();
+            }
+        }
+        eprintln!("PHASE walk_all_targets {:?} entries={walked}", t.elapsed());
+        let t = Instant::now();
+        let _ = cargo_source_roots(&root);
+        eprintln!("PHASE cargo_source_roots {:?}", t.elapsed());
+    }
+
+    #[test]
+    #[ignore]
+    fn tmp_lang_timing() {
+        use std::time::Instant;
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+        for go in [
+            ".Aplikasi/ecommerce/ecommerce-api-go",
+            ".Aplikasi/Go/goravel",
+            ".Aplikasi/Go/intrade-api",
+        ] {
+            let root = home.join(go);
+            for run in 0..2 {
+                let t = Instant::now();
+                let built = crate::go::GoEngine::build(&root);
+                let mut engine = crate::go::GoEngine::pending(&root);
+                engine.install(built);
+                eprintln!(
+                    "LANG go run={run} {:?} files={} {go}",
+                    t.elapsed(),
+                    engine.index_stats().files
+                );
+            }
+        }
+        for php in [
+            ".Aplikasi/Codeigniter/ecommerce",
+            ".Aplikasi/Redesign/cafepos",
+            ".Aplikasi/PHP/browsershot",
+        ] {
+            let root = home.join(php);
+            for run in 0..2 {
+                let t = Instant::now();
+                let built = crate::php::build(&root);
+                let mut engine = crate::php::PhpEngine::pending(&root);
+                engine.install(built);
+                eprintln!(
+                    "LANG php run={run} {:?} files={} {php}",
+                    t.elapsed(),
+                    engine.index_stats().files
+                );
+            }
+        }
+        let root = home.join(".Aplikasi/Washive/washive-mobile");
+        for run in 0..2 {
+            let t = Instant::now();
+            let built = crate::dart::DartEngine::build(&root);
+            let mut engine = crate::dart::DartEngine::default();
+            engine.install(built);
+            eprintln!(
+                "LANG dart run={run} {:?} files={}",
+                t.elapsed(),
+                engine.index_stats().files
+            );
+        }
+    }
+
+    #[test]
+    fn derive_list_traits_go_to_their_core_definition() {
+        if rust_source_file("core/src/cmp.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/lib.rs");
+        let source = "#[derive(Clone, PartialEq, Eq)]\npub struct Token(String);\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        for (word, file) in [
+            ("Clone", "clone.rs"),
+            ("PartialEq", "cmp.rs"),
+            ("Eq)", "cmp.rs"),
+        ] {
+            let column = source.find(word).unwrap() as u32 + 1;
+            let targets = engine.definition(path, source, 0, column);
+            assert_eq!(targets.len(), 1, "{word}: {targets:?}");
+            assert!(targets[0].path.ends_with(file), "{word}: {targets:?}");
+            let text = std::fs::read_to_string(&targets[0].path).unwrap();
+            let declared = text.lines().nth(targets[0].line as usize).unwrap();
+            assert!(declared.contains("trait"), "{word}: {declared}");
+        }
+    }
+
+    #[test]
+    fn caret_requirements_pick_the_compatible_locked_version() {
+        assert!(version_satisfies("1.1.0", "1.0.0"));
+        assert!(!version_satisfies("0.2.46", "1.0.0"));
+        assert!(version_satisfies("0.2.46", "0.2"));
+        assert!(!version_satisfies("0.3.0", "0.2.1"));
+        assert!(version_satisfies("2.0.0", ">=1"));
+    }
+
+    #[test]
+    fn module_from_a_dependency_ignores_same_named_module_in_its_tests() {
+        let root = tempfile::tempdir().unwrap();
+        for directory in ["app/src", "framework/src", "framework/tests"] {
+            std::fs::create_dir_all(root.path().join(directory)).unwrap();
+        }
+        std::fs::write(
+            root.path().join("app/Cargo.toml"),
+            "[workspace]\n[package]\nname = \"app\"\n[dependencies]\nlaravel-rust = { path = \"../framework\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("framework/Cargo.toml"),
+            "[package]\nname = \"laravel-rust\"\n[lib]\nname = \"laravel\"\n",
+        )
+        .unwrap();
+        let lib = root.path().join("framework/src/lib.rs");
+        std::fs::write(&lib, "pub mod time;\n").unwrap();
+        std::fs::write(
+            root.path().join("framework/src/time.rs"),
+            "pub struct Timestamp;\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("framework/tests/suite.rs"), "mod time;\n").unwrap();
+        let app = root.path().join("app/src/lib.rs");
+        let source = "use laravel::time::Timestamp;\n";
+        std::fs::write(&app, source).unwrap();
+
+        let mut engine = RustEngine::pending(&root.path().join("app"));
+        engine.install(RustEngine::build(&root.path().join("app")));
+        let module = engine.definition(&app, source, 0, 14);
+        assert_eq!(module.len(), 1, "{module:?}");
+        assert_eq!(
+            module[0].path.canonicalize().unwrap(),
+            lib.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn multiline_feature_arrays_enable_cfg_gated_modules() {
+        let root = tempfile::tempdir().unwrap();
+        for package in ["app", "framework"] {
+            std::fs::create_dir_all(root.path().join(package).join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("app/Cargo.toml"),
+            "[workspace]\n[package]\nname = \"app\"\n[dependencies]\nlaravel-rust = { path = \"../framework\", features = [\"database-postgres\"] }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("framework/Cargo.toml"),
+            "[package]\nname = \"laravel-rust\"\n[lib]\nname = \"laravel\"\n[features]\ndatabase = [\n    \"dep:sqlx\",\n]\ndatabase-postgres = [\n    \"database\",\n    \"sqlx/postgres\", # driver\n]\n",
+        )
+        .unwrap();
+        let lib = root.path().join("framework/src/lib.rs");
+        std::fs::write(&lib, "#[cfg(feature = \"database\")]\npub mod db;\n").unwrap();
+        let app = root.path().join("app/src/lib.rs");
+        let source = "laravel::db::migrations!();\n";
+        std::fs::write(&app, source).unwrap();
+
+        let mut engine = RustEngine::pending(&root.path().join("app"));
+        engine.install(RustEngine::build(&root.path().join("app")));
+        let definitions = engine.definition(&app, source, 0, 10);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert_eq!(definitions[0].line, 1);
     }
 
     #[test]

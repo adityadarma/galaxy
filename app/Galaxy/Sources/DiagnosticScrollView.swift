@@ -24,7 +24,10 @@ final class DiagnosticScrollView: NSScrollView {
     override func tile() {
         super.tile()
         updateScrollerInset()
+        extendVerticalScroller()
         updateScrollerBackdrops()
+        // The vertical track changes length with the horizontal scroller.
+        ruler.needsDisplay = true
     }
 
     /// Legacy scrollers (the diff pane) sit over a clip that still spans the
@@ -50,6 +53,16 @@ final class DiagnosticScrollView: NSScrollView {
             backdrop.frame = scroller.frame
             backdrop.isHidden = false
         }
+    }
+
+    /// AppKit stops the vertical track above the horizontal scroller and below
+    /// the top inset. The overview ruler spans the whole height, so the track
+    /// runs the full height too and the thumb reaches both ends of the ruler.
+    private func extendVerticalScroller() {
+        guard let scroller = verticalScroller, !scroller.isHidden, bounds.height > 0 else { return }
+        let frame = scroller.frame
+        guard abs(frame.minY - bounds.minY) > 0.01 || abs(frame.height - bounds.height) > 0.01 else { return }
+        scroller.frame = NSRect(x: frame.minX, y: bounds.minY, width: frame.width, height: bounds.height)
     }
 
     func updateScrollerInset() {
@@ -151,6 +164,43 @@ final class OverviewRulerView: NSView {
         enclosingScrollView?.scrollWheel(with: event)
     }
 
+    /// The editor whose rows the ticks follow. Without it, ticks fall back to
+    /// the line's share of the strip.
+    weak var editor: EditorView?
+
+    /// Top of a 0-based line's tick. The scroll thumb covers
+    /// `[offset, offset + clip] / document` of the scroller track, so a line
+    /// sits at its own row offset over the document height along that same
+    /// track. Wrapping, folds, diff spacers and open hunks make rows differ
+    /// from lines, and a horizontal scroller shortens the track.
+    private func tickY(line: UInt64) -> CGFloat {
+        let tickHeight: CGFloat = 2
+        guard let editor, let scrollView = enclosingScrollView,
+              let scroller = scrollView.verticalScroller, scroller.superview != nil else {
+            return Self.tickY(line: line, lineCount: lineCount, height: bounds.height)
+        }
+        let track = convert(scroller.rect(for: .knobSlot), from: scroller)
+        let knob = scroller.rect(for: .knob).height
+        let inset = scrollView.contentInsets.top
+        let total = editor.frame.height + inset
+        guard track.height > tickHeight, total > 0, editor.lineCount > 0 else {
+            return Self.tickY(line: line, lineCount: lineCount, height: bounds.height)
+        }
+        let top = editor.rowTop(of: min(line, UInt64(editor.lineCount - 1))) + inset
+        let range = total - scrollView.contentView.bounds.height
+        let center: CGFloat
+        if range > 0, knob > 0 {
+            // The thumb has a minimum length on long files, so it travels
+            // `track - knob`. Put the tick where the thumb's centre is when
+            // the line is in the middle of the view.
+            let centred = min(max((top - scrollView.contentView.bounds.height / 2) / range, 0), 1)
+            center = track.minY + knob / 2 + centred * (track.height - knob)
+        } else {
+            center = track.minY + top / total * track.height
+        }
+        return min(max(center - tickHeight / 2, track.minY), track.maxY - tickHeight)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         // Opaque: text scrolled sideways must not show through the strip.
         Theme.editorBackground.resolved(for: effectiveAppearance).setFill()
@@ -158,13 +208,11 @@ final class OverviewRulerView: NSView {
         let lanes = Self.lanes(in: bounds)
         for marker in gitMarkers {
             Self.color(for: marker.kind).setFill()
-            NSRect(x: lanes.git.minX, y: Self.tickY(line: marker.line, lineCount: lineCount, height: bounds.height),
-                   width: lanes.git.width, height: 2).fill()
+            NSRect(x: lanes.git.minX, y: tickY(line: marker.line), width: lanes.git.width, height: 2).fill()
         }
         for marker in markers {
             Theme.diagnostic(marker.severity).setFill()
-            NSRect(x: lanes.problems.minX, y: Self.tickY(line: marker.line, lineCount: lineCount, height: bounds.height),
-                   width: lanes.problems.width, height: 2).fill()
+            NSRect(x: lanes.problems.minX, y: tickY(line: marker.line), width: lanes.problems.width, height: 2).fill()
         }
     }
 }

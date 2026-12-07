@@ -30,8 +30,12 @@ extension MainWindowController {
             // Below the overlay scroller, so it keeps drawing over the map.
             scrollView.addSubview(minimap, positioned: .below, relativeTo: scrollView.verticalScroller)
             scrollView.ruler.autoresizingMask = []
+            scrollView.ruler.editor = editorView
             scrollView.addSubview(scrollView.ruler, positioned: .below, relativeTo: scrollView.verticalScroller)
-            editorView.onLayoutChange = { [weak self] in self?.minimap.needsDisplay = true }
+            editorView.onLayoutChange = { [weak self] in
+                self?.minimap.needsDisplay = true
+                self?.scrollView.ruler.needsDisplay = true
+            }
             scrollView.contentView.postsBoundsChangedNotifications = true
             scrollView.postsFrameChangedNotifications = true
             let center = NotificationCenter.default

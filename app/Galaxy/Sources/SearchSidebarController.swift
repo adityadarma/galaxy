@@ -906,6 +906,6 @@ final class SearchResultTableCellView: NSTableCellView {
 
     func configure(with match: WorkspaceSearchMatch) {
         fileLabel.stringValue = match.relPath
-        matchLabel.stringValue = "\(match.line + 1):\(match.column + 1)  \(match.text.trimmingCharacters(in: .whitespacesAndNewlines))"
+        matchLabel.stringValue = match.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
