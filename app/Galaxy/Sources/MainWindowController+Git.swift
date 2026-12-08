@@ -227,8 +227,50 @@ extension MainWindowController {
         sourceControl.refresh(status: status)
         activityBar.setBadge(sourceControl.changeCount, for: .sourceControl)
         refreshTabBar()
+        refreshDiffSnapshots()
         refreshGitDiff()
         refreshBlame()
+    }
+
+    /// Git state changed (stage, unstage, commit, checkout). Diff tabs reload
+    /// their snapshots so they compare the current HEAD, index and disk: after
+    /// a commit a staged diff compares against that commit, and after staging
+    /// a working-tree diff shows only what is left unstaged.
+    func refreshDiffSnapshots() {
+        guard let workspace else { return }
+        // Only Sendable values cross threads; tabs are found again by their
+        // left document once the texts are read.
+        let requests = allTabs.compactMap { tab -> (base: DocumentHandle, path: String, staged: Bool, index: Bool)? in
+            guard let base = tab.diffBase, let path = tab.relPath else { return nil }
+            return (base, path, tab.isStagedDiff, tab.diffBaseIsIndex)
+        }
+        guard !requests.isEmpty else { return }
+        // Plain text, read off the main thread: a full document per snapshot
+        // would start (and on release join) a syntax thread each time.
+        DispatchQueue.global(qos: .utility).async { [weak self, workspace, requests] in
+            let texts = requests.map { request -> (base: DocumentHandle, left: String, right: String?) in
+                let head = ((try? workspace.gitHeadText(relPath: request.path)) ?? nil) ?? ""
+                if request.staged {
+                    return (request.base, head, (try? workspace.gitIndexText(relPath: request.path)) ?? nil)
+                }
+                let left = request.index ? (((try? workspace.gitIndexText(relPath: request.path)) ?? nil) ?? "") : head
+                return (request.base, left, nil)
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.workspace === workspace else { return }
+                var activeChanged = false
+                for text in texts {
+                    guard let tab = self.allTabs.first(where: { $0.diffBase === text.base }) else { continue }
+                    var changed = text.base.replaceTextAsSaved(text: text.left)
+                    if let right = text.right, tab.doc.replaceTextAsSaved(text: right) { changed = true }
+                    if changed, tab === self.activeTab { activeChanged = true }
+                }
+                guard activeChanged, let tab = self.activeTab, self.isDiffPaneShown else { return }
+                self.applyDiffPane(for: tab)
+                self.editorView.requestDocumentRefresh(scrollCaret: false)
+                self.refreshGitDiff()
+            }
+        }
     }
 
     func showGitBranchPicker() {
@@ -354,14 +396,18 @@ extension MainWindowController {
         let stagedDiff = tab.isStagedDiff
         let open = editorView.inlineGitHunk
         DispatchQueue.global(qos: .utility).async { [weak self, workspace, path, text, open, document, revision, diffBaseText, stagedDiff] in
-            let changes = stagedDiff ? [] : ((try? workspace.gitDiffLines(relPath: path, text: text)) ?? [])
-            let mapped = stagedDiff ? [:] : Self.gitLineMarkers(changes)
             let hunks: [GitDiffHunkInfo]
             if let diffBaseText {
                 hunks = workspace.gitDiffHunksBetween(oldText: diffBaseText, newText: text)
             } else {
                 hunks = open != nil ? ((try? workspace.gitDiffHunks(relPath: path, text: text)) ?? []) : []
             }
+            // A diff tab marks what its two panes differ in, e.g. only the
+            // unstaged part once the rest is staged; other tabs compare with HEAD.
+            let changes = diffBaseText != nil
+                ? Self.gitLineChanges(hunks)
+                : ((try? workspace.gitDiffLines(relPath: path, text: text)) ?? [])
+            let mapped = Self.gitLineMarkers(changes)
             let map = wantsHunks ? DiffLineMap(hunks) : nil
             let inlineChanges = map.flatMap { map in
                 diffBaseText.map { map.inlineChanges(oldText: $0, newText: text) }
@@ -612,6 +658,7 @@ extension MainWindowController {
         if let i = existing, staged != true {
             tabs[i].isPreview = false
             tabs[i].diffBase = base
+            tabs[i].diffBaseIsIndex = staged == false
             tabs[i].isDeletedOnDisk = staged != true && deleted
             if activeIndex == i {
                 applyDiffPane(for: tabs[i])
@@ -642,6 +689,7 @@ extension MainWindowController {
             tab.fileKey = Self.fileKey(doc.path())
             tab.relPath = relPath
             tab.diffBase = base
+            tab.diffBaseIsIndex = staged == false
             tab.isStagedDiff = staged == true
             tab.isDeletedOnDisk = staged != true && deleted
             add(tab, replacing: existing ?? slotForOpening(preview: false))
@@ -879,6 +927,7 @@ extension MainWindowController {
                     // The right document still contains the working copy, but
                     // the left snapshot must follow the newly staged index.
                     tab.diffBase = ((try? workspace.gitIndexDocument(relPath: path)) ?? nil) ?? self.bridge.newDocument()
+                    tab.diffBaseIsIndex = true
                     if self.activeTab === tab {
                         self.applyDiffPane(for: tab)
                     }
@@ -890,6 +939,17 @@ extension MainWindowController {
                     self.statusLabel.stringValue = "Staged change."
                 }
             }
+        }
+    }
+
+    /// Gutter changes for the hunks between a diff tab's panes, classified like
+    /// the HEAD gutter: only new lines is an addition, only old lines a
+    /// deletion (marking the line above), else an edit. Lines are 1-based.
+    nonisolated static func gitLineChanges(_ hunks: [GitDiffHunkInfo]) -> [GitLineChangeInfo] {
+        hunks.flatMap { hunk -> [GitLineChangeInfo] in
+            if hunk.newLen == 0 { return [GitLineChangeInfo(line: max(hunk.newStart, 1), kind: .deleted)] }
+            let kind: GitLineChangeKind = hunk.oldLen == 0 ? .added : .modified
+            return (0..<hunk.newLen).map { GitLineChangeInfo(line: hunk.newStart + $0 + 1, kind: kind) }
         }
     }
 

@@ -4,7 +4,7 @@
 //! external language server. Type inference, macro expansion, and Cargo
 //! feature selection are implemented here as the native engine grows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -811,6 +811,9 @@ impl RustEngine {
             next: HashMap::new(),
         };
         let packages = cargo_packages(root);
+        if let Some(shared) = &mut cache.shared {
+            shared.seed(&packages, &mut file_cache.previous);
+        }
         let roots = cargo_source_roots(root);
         let module_graph = static_module_graph(&packages, &mut file_cache);
         let mut candidates = Vec::new();
@@ -944,6 +947,9 @@ impl RustEngine {
             uses.insert(path, parsed_uses);
         }
         cache.files = file_cache.next;
+        if let Some(shared) = &cache.shared {
+            shared.store(&cache.files);
+        }
         declarations.sort_by(|left, right| {
             (&left.name, &left.path, left.line).cmp(&(&right.name, &right.path, right.line))
         });
@@ -4217,14 +4223,124 @@ enum StaticItem {
 #[derive(Debug, Default)]
 pub struct RustIndexCache {
     files: HashMap<PathBuf, CachedRustFile>,
+    shared: Option<SharedDependencyCache>,
 }
 
-const RUST_INDEX_CACHE_SCHEMA: u32 = 2;
+/// Parse results of dependency sources that never change once downloaded
+/// (`~/.cargo/registry/src/<index>/name-version` and git checkouts), stored
+/// once per package and reused by every project that depends on it.
+#[derive(Debug)]
+struct SharedDependencyCache {
+    directory: PathBuf,
+    /// Folders whose packages are immutable.
+    immutable: Vec<PathBuf>,
+    /// Bytes read per package root, to skip rewriting an unchanged file.
+    loaded: HashMap<PathBuf, Vec<u8>>,
+}
+
+#[derive(serde::Serialize)]
+struct StoredDependencyRef<'a> {
+    schema: u32,
+    root: &'a Path,
+    files: BTreeMap<&'a PathBuf, &'a CachedRustFile>,
+}
+
+#[derive(serde::Deserialize)]
+struct StoredDependency {
+    schema: u32,
+    root: PathBuf,
+    files: BTreeMap<PathBuf, CachedRustFile>,
+}
+
+impl SharedDependencyCache {
+    fn file_for(&self, root: &Path) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        root.hash(&mut hasher);
+        self.directory.join(format!(
+            "{:016x}.rust-dependency-v{RUST_INDEX_CACHE_SCHEMA}",
+            hasher.finish()
+        ))
+    }
+
+    fn immutable_roots(&self, packages: &[CargoPackage]) -> Vec<PathBuf> {
+        let mut roots: Vec<_> = packages
+            .iter()
+            .filter(|package| package.indexed)
+            .map(|package| package.root.clone())
+            .filter(|root| self.immutable.iter().any(|folder| root.starts_with(folder)))
+            .collect();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// Adds stored entries of `packages` that the project cache lacks.
+    fn seed(&mut self, packages: &[CargoPackage], files: &mut HashMap<PathBuf, CachedRustFile>) {
+        for root in self.immutable_roots(packages) {
+            let bytes = std::fs::read(self.file_for(&root)).unwrap_or_default();
+            if let Ok(stored) = bincode::deserialize::<StoredDependency>(&bytes)
+                && stored.schema == RUST_INDEX_CACHE_SCHEMA
+                && stored.root == root
+            {
+                for (path, file) in stored.files {
+                    files.entry(path).or_insert(file);
+                }
+            }
+            self.loaded.insert(root, bytes);
+        }
+    }
+
+    /// Writes each dependency's entries from this build when they differ from
+    /// what was loaded.
+    fn store(&self, files: &HashMap<PathBuf, CachedRustFile>) {
+        let mut grouped: HashMap<&Path, BTreeMap<&PathBuf, &CachedRustFile>> = HashMap::new();
+        for (path, file) in files {
+            if let Some(root) = path
+                .ancestors()
+                .find(|ancestor| self.loaded.contains_key(*ancestor))
+            {
+                grouped.entry(root).or_default().insert(path, file);
+            }
+        }
+        for (root, files) in grouped {
+            let Ok(bytes) = bincode::serialize(&StoredDependencyRef {
+                schema: RUST_INDEX_CACHE_SCHEMA,
+                root,
+                files,
+            }) else {
+                continue;
+            };
+            if self.loaded.get(root) == Some(&bytes) {
+                continue;
+            }
+            if let Err(error) = write_atomically(&self.file_for(root), &bytes) {
+                tracing::warn!(root = %root.display(), %error, "failed to save shared Rust dependency cache");
+            }
+        }
+    }
+}
+
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("cache path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    io::Write::write_all(&mut temporary, bytes)?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Version of the cached parse results. Bump it whenever scanning,
+/// declaration collection or use-binding extraction produces different
+/// output, or when a cached type changes shape. Rebuilding Galaxy without such
+/// a change keeps the cache.
+const RUST_INDEX_CACHE_SCHEMA: u32 = 3;
 
 #[derive(serde::Serialize)]
 struct StoredRustIndexRef<'a> {
     schema: u32,
-    engine: u128,
     root: &'a Path,
     files: &'a HashMap<PathBuf, CachedRustFile>,
 }
@@ -4232,55 +4348,70 @@ struct StoredRustIndexRef<'a> {
 #[derive(serde::Deserialize)]
 struct StoredRustIndex {
     schema: u32,
-    engine: u128,
     root: PathBuf,
     files: HashMap<PathBuf, CachedRustFile>,
 }
 
 impl RustIndexCache {
-    /// Loads the cache saved for `root`. An unreadable file, another schema,
-    /// another root or a rebuilt executable gives an empty cache.
+    /// Loads the cache saved for `root`. An unreadable file, another schema
+    /// or another root gives an empty cache.
     pub fn load(path: &Path, root: &Path) -> Self {
         let files = std::fs::read(path)
             .ok()
-            .and_then(|bytes| bincode::deserialize::<StoredRustIndex>(&bytes).ok())
-            .filter(|stored| {
-                stored.schema == RUST_INDEX_CACHE_SCHEMA
-                    && stored.engine == engine_stamp()
-                    && stored.root == root
+            // The schema leads the file. Check it first so a file written in
+            // an older layout is never decoded as the current one.
+            .filter(|bytes| {
+                bytes
+                    .get(..4)
+                    .and_then(|prefix| bincode::deserialize::<u32>(prefix).ok())
+                    == Some(RUST_INDEX_CACHE_SCHEMA)
             })
+            .and_then(|bytes| bincode::deserialize::<StoredRustIndex>(&bytes).ok())
+            .filter(|stored| stored.schema == RUST_INDEX_CACHE_SCHEMA && stored.root == root)
             .map(|stored| stored.files)
             .unwrap_or_default();
-        Self { files }
+        Self {
+            files,
+            shared: None,
+        }
+    }
+
+    /// Also reuse and update the per-dependency cache in `directory` for
+    /// crates downloaded by Cargo, which other projects share.
+    pub fn with_shared_dependencies(self, directory: PathBuf) -> Self {
+        let immutable = cargo_home()
+            .map(|home| vec![home.join("registry/src"), home.join("git/checkouts")])
+            .unwrap_or_default();
+        self.with_shared_dependencies_in(directory, immutable)
+    }
+
+    fn with_shared_dependencies_in(mut self, directory: PathBuf, immutable: Vec<PathBuf>) -> Self {
+        // Package roots are canonical, so compare against canonical folders.
+        let immutable = immutable
+            .into_iter()
+            .map(|folder| folder.canonicalize().unwrap_or(folder))
+            .collect();
+        self.shared = Some(SharedDependencyCache {
+            directory,
+            immutable,
+            loaded: HashMap::new(),
+        });
+        self
     }
 
     pub fn save(&self, path: &Path, root: &Path) -> io::Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("cache path has no parent"))?;
-        std::fs::create_dir_all(parent)?;
+        self.save_with_schema(path, root, RUST_INDEX_CACHE_SCHEMA)
+    }
+
+    fn save_with_schema(&self, path: &Path, root: &Path, schema: u32) -> io::Result<()> {
         let bytes = bincode::serialize(&StoredRustIndexRef {
-            schema: RUST_INDEX_CACHE_SCHEMA,
-            engine: engine_stamp(),
+            schema,
             root,
             files: &self.files,
         })
         .map_err(io::Error::other)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        io::Write::write_all(&mut temporary, &bytes)?;
-        temporary.persist(path).map_err(|error| error.error)?;
-        Ok(())
+        write_atomically(path, &bytes)
     }
-}
-
-/// Modification time of the running executable. Parse results are only valid
-/// for the parser code that produced them, so a rebuilt app drops the cache.
-fn engine_stamp() -> u128 {
-    std::env::current_exe()
-        .and_then(std::fs::metadata)
-        .ok()
-        .and_then(|metadata| FileStamp::of(&metadata))
-        .map_or(0, |stamp| stamp.modified_nanos)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -9838,6 +9969,90 @@ impl Migrator {\n\
     }
 
     #[test]
+    fn index_cache_is_kept_for_the_same_schema_and_dropped_for_another() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn run() {}\n").unwrap();
+        let mut cache = RustIndexCache::default();
+        RustEngine::build_with_cache(root.path(), &mut cache);
+        let file = root.path().join("cache.bin");
+        cache.save(&file, root.path()).unwrap();
+        assert!(!RustIndexCache::load(&file, root.path()).files.is_empty());
+        cache
+            .save_with_schema(&file, root.path(), RUST_INDEX_CACHE_SCHEMA - 1)
+            .unwrap();
+        assert!(RustIndexCache::load(&file, root.path()).files.is_empty());
+        std::fs::write(&file, [1, 2]).unwrap();
+        assert!(RustIndexCache::load(&file, root.path()).files.is_empty());
+    }
+
+    #[test]
+    fn shared_dependency_cache_is_reused_by_another_project() {
+        let base = tempfile::tempdir().unwrap();
+        let registry = base.path().join("registry/src/index");
+        let dependency = registry.join("dep-1.0.0");
+        std::fs::create_dir_all(dependency.join("src")).unwrap();
+        std::fs::write(dependency.join("Cargo.toml"), "[package]\nname = \"dep\"\n").unwrap();
+        let lib = dependency.join("src/lib.rs");
+        std::fs::write(&lib, "pub fn alpha() {}\n").unwrap();
+        let modified = std::fs::metadata(&lib).unwrap().modified().unwrap();
+        let project = |name: &str| {
+            let root = base.path().join(name);
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(
+                root.join("Cargo.toml"),
+                format!(
+                    "[workspace]\n[package]\nname = \"{name}\"\n[dependencies]\ndep = {{ path = \"{}\" }}\n",
+                    dependency.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(root.join("src/lib.rs"), "use dep::alpha;\n").unwrap();
+            root
+        };
+        let shared = base.path().join("shared");
+        let immutable = vec![base.path().join("registry/src")];
+        let names = |built: &Built| {
+            built
+                .declarations
+                .iter()
+                .filter(|item| item.crate_name == "dep")
+                .map(|item| item.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let first = project("first");
+        let mut cache = RustIndexCache::default()
+            .with_shared_dependencies_in(shared.clone(), immutable.clone());
+        assert_eq!(
+            names(&RustEngine::build_with_cache(&first, &mut cache)),
+            ["alpha"]
+        );
+
+        // Same size and modification time: only a reused parse still says
+        // `alpha`.
+        std::fs::write(&lib, "pub fn bravo() {}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&lib)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let second = project("second");
+        let mut cache = RustIndexCache::default().with_shared_dependencies_in(shared, immutable);
+        assert_eq!(
+            names(&RustEngine::build_with_cache(&second, &mut cache)),
+            ["alpha"]
+        );
+        assert_eq!(names(&RustEngine::build(&second)), ["bravo"]);
+    }
+
+    #[test]
     fn diagnostics_fingerprint_ignores_bodies_but_tracks_declarations() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -9965,124 +10180,6 @@ impl Migrator {\n\
                 .all(|problem| !problem.message.contains("migrations")),
             "{diagnostics:?}"
         );
-    }
-
-    #[test]
-    #[ignore]
-    fn tmp_warm_profile() {
-        use std::time::Instant;
-        let root = std::path::PathBuf::from(std::env::var("HOME").unwrap())
-            .join(".Aplikasi/Laravel/laravel-rust");
-        let mut cache = RustIndexCache::default();
-        let t = Instant::now();
-        let cold = RustEngine::build_with_cache(&root, &mut cache);
-        eprintln!(
-            "PHASE cold_build {:?} files={} decls={}",
-            t.elapsed(),
-            cold.files.len(),
-            cold.declarations.len()
-        );
-        let t = Instant::now();
-        let warm = RustEngine::build_with_cache(&root, &mut cache);
-        eprintln!(
-            "PHASE warm_build {:?} files={} decls={}",
-            t.elapsed(),
-            warm.files.len(),
-            warm.declarations.len()
-        );
-        let packages = cargo_packages(&root);
-        let targets: usize = packages.iter().map(|p| p.targets.len()).sum();
-        let roots: HashSet<_> = packages
-            .iter()
-            .flat_map(|p| p.targets.iter().map(|t| t.source_root.clone()))
-            .collect();
-        eprintln!(
-            "COUNT targets={targets} distinct_source_roots={}",
-            roots.len()
-        );
-        let mut fc = FileCache {
-            previous: std::mem::take(&mut cache.files),
-            next: HashMap::new(),
-        };
-        let t = Instant::now();
-        let graph = static_module_graph(&packages, &mut fc);
-        eprintln!(
-            "PHASE warm_module_graph {:?} files={}",
-            t.elapsed(),
-            graph.identities.len()
-        );
-        let t = Instant::now();
-        let mut walked = 0usize;
-        for package in packages.iter().filter(|p| p.indexed) {
-            for target in &package.targets {
-                let mut walker = WalkBuilder::new(&target.source_root);
-                walker
-                    .hidden(false)
-                    .git_ignore(true)
-                    .git_global(true)
-                    .parents(true);
-                walked += walker.build().flatten().count();
-            }
-        }
-        eprintln!("PHASE walk_all_targets {:?} entries={walked}", t.elapsed());
-        let t = Instant::now();
-        let _ = cargo_source_roots(&root);
-        eprintln!("PHASE cargo_source_roots {:?}", t.elapsed());
-    }
-
-    #[test]
-    #[ignore]
-    fn tmp_lang_timing() {
-        use std::time::Instant;
-        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
-        for go in [
-            ".Aplikasi/ecommerce/ecommerce-api-go",
-            ".Aplikasi/Go/goravel",
-            ".Aplikasi/Go/intrade-api",
-        ] {
-            let root = home.join(go);
-            for run in 0..2 {
-                let t = Instant::now();
-                let built = crate::go::GoEngine::build(&root);
-                let mut engine = crate::go::GoEngine::pending(&root);
-                engine.install(built);
-                eprintln!(
-                    "LANG go run={run} {:?} files={} {go}",
-                    t.elapsed(),
-                    engine.index_stats().files
-                );
-            }
-        }
-        for php in [
-            ".Aplikasi/Codeigniter/ecommerce",
-            ".Aplikasi/Redesign/cafepos",
-            ".Aplikasi/PHP/browsershot",
-        ] {
-            let root = home.join(php);
-            for run in 0..2 {
-                let t = Instant::now();
-                let built = crate::php::build(&root);
-                let mut engine = crate::php::PhpEngine::pending(&root);
-                engine.install(built);
-                eprintln!(
-                    "LANG php run={run} {:?} files={} {php}",
-                    t.elapsed(),
-                    engine.index_stats().files
-                );
-            }
-        }
-        let root = home.join(".Aplikasi/Washive/washive-mobile");
-        for run in 0..2 {
-            let t = Instant::now();
-            let built = crate::dart::DartEngine::build(&root);
-            let mut engine = crate::dart::DartEngine::default();
-            engine.install(built);
-            eprintln!(
-                "LANG dart run={run} {:?} files={}",
-                t.elapsed(),
-                engine.index_stats().files
-            );
-        }
     }
 
     #[test]

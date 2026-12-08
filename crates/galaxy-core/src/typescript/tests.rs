@@ -1269,6 +1269,31 @@ fn narrows_nullable_unions_after_or_condition_and_continue() {
 }
 
 #[test]
+fn optional_interface_properties_may_be_omitted() {
+    let index = DocumentIndex::parse(
+        "confirm.tsx",
+        "type Variant = \"danger\" | \"primary\";\n\
+         interface Options {\n\
+           title?: string;\n\
+           variant?: Variant;\n\
+           onConfirm: () => void | Promise<void>;\n\
+         }\n\
+         interface Inline { label: string; size?: number }\n\
+         const defaults: Options = {\n\
+           onConfirm: () => {},\n\
+         };\n\
+         const inline: { name: string; age?: number } = { name: 'a' };\n\
+         const missing: Inline = { size: 1 };\n",
+    );
+    let codes: Vec<_> = index
+        .type_diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.range.start.line))
+        .collect();
+    assert_eq!(codes, [("TS2322", 11)]);
+}
+
+#[test]
 fn early_return_narrowing_ends_with_its_block() {
     let index = DocumentIndex::parse(
         "scope.ts",

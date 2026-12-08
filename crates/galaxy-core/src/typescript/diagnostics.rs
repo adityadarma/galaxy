@@ -54,6 +54,8 @@ pub(super) enum Type {
     Function(Vec<Type>, usize, Box<Type>, Vec<String>),
     Named(String, Vec<Type>),
     Union(Vec<Type>),
+    /// An object property declared with `?`, which an object literal may omit.
+    Optional(Box<Type>),
     LibraryValue(String),
     LibraryCallable(Vec<stdlib::LibSignature>),
 }
@@ -166,7 +168,14 @@ pub(super) fn collect_type_declarations(text: &str, node: Node<'_>, state: &mut 
                             .child_by_field_name("type")
                             .map(|n| parse_type(text, n))
                             .unwrap_or(Type::Unknown);
-                        properties.insert(field.to_owned(), ty);
+                        let mut item_cursor = item.walk();
+                        let optional = item
+                            .children(&mut item_cursor)
+                            .any(|child| child.kind() == "?");
+                        properties.insert(
+                            field.to_owned(),
+                            if optional { optional_type(ty) } else { ty },
+                        );
                     }
                     let mut cursor = item.walk();
                     stack.extend(item.named_children(&mut cursor));
@@ -495,7 +504,13 @@ pub(super) fn infer_type(text: &str, node: Node<'_>, state: &mut TypeState) -> T
                 .and_then(|n| node_text(text, n))
                 .unwrap_or("");
             match resolve(&object, state) {
-                Type::Object(fields) => fields.get(property).cloned().unwrap_or(Type::Unknown),
+                // Reading `options.title` may give `undefined`, which only
+                // `strictNullChecks` rejects. Keep the declared type.
+                Type::Object(fields) => match fields.get(property).cloned() {
+                    Some(Type::Optional(ty)) => *ty,
+                    Some(ty) => ty,
+                    None => Type::Unknown,
+                },
                 Type::LibraryValue(owner) => state
                     .stdlib
                     .value_member(&owner, property)
@@ -773,11 +788,17 @@ pub(super) fn assignable(expected: &Type, actual: &Type, state: &TypeState) -> b
         (Type::Union(types), actual) => types.iter().any(|ty| assignable(ty, &actual, state)),
         (Type::Primitive(a), Type::Primitive(b)) => a == b,
         (Type::Null, Type::Null) | (Type::Undefined, Type::Undefined) => true,
+        // An object literal may omit only optional properties (`title?: string`).
         (Type::Object(expected), Type::Object(actual)) => expected.iter().all(|(name, ty)| {
-            actual
-                .get(name)
-                .is_some_and(|actual| assignable(ty, actual, state))
+            actual.get(name).map_or_else(
+                || matches!(ty, Type::Optional(_)),
+                |actual| assignable(ty, actual, state),
+            )
         }),
+        (Type::Optional(expected), actual) => {
+            actual == Type::Undefined || assignable(&expected, &actual, state)
+        }
+        (expected, Type::Optional(actual)) => assignable(&expected, &actual, state),
         _ => false,
     }
 }
@@ -823,6 +844,7 @@ pub(super) fn substitute(ty: &Type, parameters: &[String], args: &[Type]) -> Typ
             Box::new(substitute(result, parameters, args)),
             generic.clone(),
         ),
+        Type::Optional(item) => Type::Optional(Box::new(substitute(item, parameters, args))),
         Type::LibraryValue(_) | Type::LibraryCallable(_) => ty.clone(),
         _ => ty.clone(),
     }
@@ -901,10 +923,13 @@ pub(super) fn parse_type_text(text: &str) -> Type {
                 .split(';')
                 .filter_map(|field| {
                     field.split_once(':').map(|(name, ty)| {
-                        (
-                            name.trim().trim_end_matches('?').to_owned(),
-                            parse_type_text(ty),
-                        )
+                        let name = name.trim();
+                        match name.strip_suffix('?') {
+                            Some(name) => {
+                                (name.trim().to_owned(), optional_type(parse_type_text(ty)))
+                            }
+                            None => (name.to_owned(), parse_type_text(ty)),
+                        }
                     })
                 })
                 .collect(),
@@ -923,6 +948,14 @@ pub(super) fn parse_type_text(text: &str) -> Type {
                 });
             Type::Named(name.to_owned(), args)
         }
+    }
+}
+
+/// The type of an optional property such as `title?: string`.
+fn optional_type(ty: Type) -> Type {
+    match ty {
+        Type::Optional(_) => ty,
+        ty => Type::Optional(Box::new(ty)),
     }
 }
 

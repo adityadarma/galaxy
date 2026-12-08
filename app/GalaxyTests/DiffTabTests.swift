@@ -34,6 +34,28 @@ final class DiffTabTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0, "git \(args.joined(separator: " "))")
     }
 
+    /// The open workspace reads Git status in the background, which can hold
+    /// `index.lock` for a moment. Retry only that failure.
+    private func gitWhileAppRuns(_ args: String...) throws {
+        for attempt in 0..<50 {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["git", "-C", root.path] + args
+            let errors = Pipe()
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = errors
+            try process.run()
+            process.waitUntilExit()
+            let message = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            if process.terminationStatus == 0 { return }
+            guard message.contains("index.lock"), attempt < 49 else {
+                XCTFail("git \(args.joined(separator: " ")): \(message)")
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+    }
+
     private func makeController() throws -> MainWindowController {
         let c = MainWindowController(bridge: CoreBridge())
         c.showWindow(nil)
@@ -80,6 +102,47 @@ final class DiffTabTests: XCTestCase {
         XCTAssertFalse(c.activeTab?.isStagedDiff ?? true)
         XCTAssertFalse(c.editorView.isReadOnly)
         XCTAssertEqual(c.tabs.filter { $0.relPath == "tracked.txt" && $0.diffBase != nil }.count, 2)
+    }
+
+    func testDiffTabsFollowStagingAndCommits() throws {
+        let c = try makeController()
+        defer { c.window?.orderOut(nil) }
+        let workspace = try XCTUnwrap(c.workspace)
+        c.openWorkspaceDiff(workspace, relPath: "tracked.txt", staged: false)
+        waitForDiff(c)
+        XCTAssertEqual(c.diffMap.hunks.count, 2)
+        XCTAssertEqual(c.editorView.gitLineChanges, [2: .modified, 5: .added])
+
+        func wait(_ done: () -> Bool) {
+            let deadline = Date().addingTimeInterval(5)
+            while !done(), Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+
+        // Stage everything, then edit one more line: only that edit remains.
+        try gitWhileAppRuns("add", "tracked.txt")
+        let file = root.appendingPathComponent("tracked.txt")
+        try "one\nTWO\nthree\nFOUR\nfive\n".write(to: file, atomically: true, encoding: .utf8)
+        _ = try c.activeTab?.doc.reloadFromDisk()
+        c.refreshGitStatus()
+        wait { c.activeTab?.diffBase?.text() == "one\nTWO\nthree\nfour\nfive\n" && c.diffMap.hunks.count == 1 }
+        XCTAssertEqual(c.activeTab?.diffBase?.text(), "one\nTWO\nthree\nfour\nfive\n", "left side is the index")
+        XCTAssertEqual(c.diffMap.hunks.count, 1)
+        wait { c.editorView.gitLineChanges == [4: .modified] }
+        XCTAssertEqual(c.editorView.gitLineChanges, [4: .modified], "gutter marks only the unstaged edit")
+
+        // A staged diff compares the index with HEAD and follows a commit.
+        c.openWorkspaceDiff(workspace, relPath: "tracked.txt", staged: true)
+        wait { c.activeTab?.isStagedDiff == true && !c.diffMap.hunks.isEmpty }
+        XCTAssertEqual(c.activeTab?.diffBase?.text(), "one\ntwo\nthree\nfour\n")
+        try gitWhileAppRuns("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "second")
+        c.refreshGitStatus()
+        wait { c.activeTab?.diffBase?.text() == "one\nTWO\nthree\nfour\nfive\n" && c.diffMap.hunks.isEmpty }
+        XCTAssertEqual(c.activeTab?.diffBase?.text(), "one\nTWO\nthree\nfour\nfive\n", "left side is the new commit")
+        XCTAssertEqual(c.activeTab?.doc.text(), "one\nTWO\nthree\nfour\nfive\n")
+        XCTAssertTrue(c.diffMap.hunks.isEmpty)
+        XCTAssertEqual(c.editorView.gitLineChanges, [:])
     }
 
     func testDiffHunkButtonsRevertOneChangeAndStageAnother() throws {

@@ -70,6 +70,8 @@ final class EditorTab {
     var diffBase: DocumentHandle?
     /// Staged diff compares HEAD to index; other diff tabs compare index to disk.
     var isStagedDiff = false
+    /// A working-tree diff whose left side is the index rather than HEAD.
+    var diffBaseIsIndex = false
     /// Who last changed each line, for the inline blame; refreshed after edits.
     var blame: BlameInfo?
     /// Document line count when `blame` was computed. Edits that add or remove

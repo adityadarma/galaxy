@@ -5156,6 +5156,9 @@ fn build_rust_index(root: &Path) -> rust::Built {
         return RustEngine::build(root);
     };
     let mut cache = rust::RustIndexCache::load(&path, root);
+    if let Some(shared) = path.parent().and_then(Path::parent) {
+        cache = cache.with_shared_dependencies(shared.join("dependency-index"));
+    }
     let built = RustEngine::build_with_cache(root, &mut cache);
     if let Err(error) = cache.save(&path, root) {
         tracing::warn!(root = %root.display(), %error, "failed to save Rust index cache");
@@ -6517,6 +6520,22 @@ impl Workspace {
         Ok(Some(Arc::new(DocumentHandle::new(doc, path))))
     }
 
+    /// Text of a file in `HEAD`, without the editor state of a document.
+    pub fn git_head_text(&self, rel_path: String) -> Result<Option<String>, CoreError> {
+        let Some(bytes) = galaxy_core::git::head_blob(self.inner.root(), &rel_path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Document::from_bytes(&bytes)?.text()))
+    }
+
+    /// Text of a file in the index, without the editor state of a document.
+    pub fn git_index_text(&self, rel_path: String) -> Result<Option<String>, CoreError> {
+        let Some(bytes) = galaxy_core::git::index_blob(self.inner.root(), &rel_path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Document::from_bytes(&bytes)?.text()))
+    }
+
     /// The staged version of a file, or `None` when it is absent from the index.
     pub fn git_index_document(
         &self,
@@ -7821,6 +7840,26 @@ impl DocumentHandle {
         st.syntax = syntax_for(&st.path, &st.editor.doc);
         tracing::info!(path = %st.path.display(), changed, "reloaded document from disk");
         Ok(changed)
+    }
+
+    /// Replaces the buffer with `text` like `reload_from_disk`, for read-only
+    /// snapshots that follow Git rather than the disk, such as the staged side
+    /// of a diff. Returns `true` if the text changed.
+    pub fn replace_text_as_saved(&self, text: String) -> bool {
+        let mut st = self.lock();
+        let Ok(new) = Document::from_bytes(text.as_bytes()) else {
+            return false;
+        };
+        if st.editor.doc.text() == new.text() {
+            return false;
+        }
+        let changed = st.editor.reload(&new, Instant::now());
+        st.saved_state = st.editor.history.state_id();
+        let st = &mut *st;
+        if changed && let Some(syntax) = st.syntax.as_mut() {
+            syntax.submit(&st.editor.doc);
+        }
+        changed
     }
 
     /// Keeps the buffer after the file changed on disk: the change is not
