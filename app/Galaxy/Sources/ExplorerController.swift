@@ -144,6 +144,23 @@ final class ExplorerController: NSObject {
         return true
     }
 
+    /// Relists after something changed inside `dirs`, folders the watcher
+    /// does not index (`dist`, `target`, ...). Only a folder that is open in
+    /// the explorer matters: a closed one lists itself when it is opened.
+    func refresh(changedDirs dirs: [String]) {
+        guard workspace != nil, roots != nil, !dirs.isEmpty else { return }
+        var listed = Set<String>()
+        var stack = roots ?? []
+        while let node = stack.popLast() {
+            if let children = node.children {
+                listed.insert(node.entry.relPath)
+                stack.append(contentsOf: children)
+            }
+        }
+        guard dirs.contains(where: { listed.contains($0) }) else { return }
+        refresh()
+    }
+
     /// Lists everything again, keeping open folders open and the selected
     /// row selected (without opening it again).
     func refresh() {

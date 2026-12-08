@@ -59,8 +59,11 @@ extension MainWindowController {
     /// A watcher batch (M2-02): update the explorer and the file index.
     fileprivate func workspaceChanged(_ batch: WatchBatch, generation: Int) {
         guard generation == watchGeneration, workspace != nil else { return }
-        if batch.gitChanged && !batch.rescan && batch.paths.isEmpty {
-            refreshGitStatus()
+        if !batch.rescan && batch.paths.isEmpty {
+            // Only Git metadata, or only folders such as `dist` that are not
+            // indexed: nothing for the file index or open files to do.
+            explorer.refresh(changedDirs: batch.excludedDirs)
+            if batch.gitChanged { refreshGitStatus() }
             onWorkspaceChangesApplied?(batch)
             return
         }
@@ -75,7 +78,9 @@ extension MainWindowController {
             onWorkspaceChangesApplied?(batch)
             return
         }
-        explorer.refresh(changed: batch.paths)
+        if !explorer.refresh(changed: batch.paths) {
+            explorer.refresh(changedDirs: batch.excludedDirs)
+        }
         refreshGitStatus()
         checkOpenFiles(changed: batch.paths)
         updateFileFinder(changed: batch.paths) { [weak self] in

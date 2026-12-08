@@ -6201,6 +6201,7 @@ impl Workspace {
                 paths: batch.paths,
                 rescan: batch.rescan,
                 git_changed: batch.git_changed,
+                excluded_dirs: batch.excluded_dirs,
             });
         })?;
         Ok(Arc::new(WorkspaceWatch {
@@ -6725,6 +6726,10 @@ pub struct WatchBatch {
     pub rescan: bool,
     /// Repository metadata changed; refresh branch, upstream, and status.
     pub git_changed: bool,
+    /// Folders inside `node_modules`, `target`, `dist` or `build` where
+    /// something changed. Not in `paths` and not indexed; only the explorer
+    /// relists them, when open.
+    pub excluded_dirs: Vec<String>,
 }
 
 /// Implemented in Swift. Called on the watcher thread.

@@ -9,7 +9,9 @@
 //! Paths in a batch are relative to the root, `/` separated, sorted and
 //! deduplicated. Changes inside `.git` are reduced to a `git_changed` signal;
 //! changes inside built-in excluded folders (`node_modules`, `target`, ...)
-//! are dropped here. `.gitignore` rules are applied later by
+//! are not indexed: only their parent folders are reported in
+//! `excluded_dirs`, so the explorer can relist them. `.gitignore` rules are
+//! applied later by
 //! `Workspace::index_delta`, which checks the disk anyway. When events may
 //! have been lost (FSEvents asks for a
 //! rescan, the root itself changed, or a batch grows past
@@ -34,6 +36,8 @@ pub const QUIET: Duration = Duration::from_millis(60);
 pub const MAX_DELAY: Duration = Duration::from_millis(300);
 /// Above this many paths a batch becomes a rescan.
 pub const MAX_BATCH_PATHS: usize = 1_000;
+/// A build can touch thousands of folders; only this many are reported.
+pub const MAX_EXCLUDED_DIRS: usize = 200;
 
 /// Changed paths since the previous batch.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -45,6 +49,10 @@ pub struct ChangeBatch {
     pub rescan: bool,
     /// Git metadata changed without exposing `.git` paths to workspace consumers.
     pub git_changed: bool,
+    /// Folders inside `node_modules`, `target`, `dist` and `build` where
+    /// something changed. Their files are not in `paths` (they are not
+    /// indexed), but the explorer shows them, so it relists these when open.
+    pub excluded_dirs: Vec<String>,
 }
 
 /// Collects events into one batch. Separate from the thread so it can be
@@ -57,6 +65,7 @@ pub(crate) struct Batcher {
     paths: BTreeSet<String>,
     rescan: bool,
     git_changed: bool,
+    excluded_dirs: BTreeSet<String>,
 }
 
 impl Batcher {
@@ -72,6 +81,7 @@ impl Batcher {
             paths: BTreeSet::new(),
             rescan: false,
             git_changed: false,
+            excluded_dirs: BTreeSet::new(),
         }
     }
 
@@ -113,6 +123,11 @@ impl Batcher {
             return;
         }
         if !is_relevant(&rel) {
+            if let Some(dir) = excluded_parent(&rel)
+                && self.excluded_dirs.len() < MAX_EXCLUDED_DIRS
+            {
+                self.excluded_dirs.insert(dir.to_owned());
+            }
             return;
         }
         self.paths.insert(rel);
@@ -122,7 +137,7 @@ impl Batcher {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        !self.rescan && self.paths.is_empty() && !self.git_changed
+        !self.rescan && self.paths.is_empty() && !self.git_changed && self.excluded_dirs.is_empty()
     }
 
     pub(crate) fn take(&mut self) -> ChangeBatch {
@@ -130,12 +145,16 @@ impl Batcher {
             paths: std::mem::take(&mut self.paths).into_iter().collect(),
             rescan: std::mem::take(&mut self.rescan),
             git_changed: std::mem::take(&mut self.git_changed),
+            excluded_dirs: std::mem::take(&mut self.excluded_dirs)
+                .into_iter()
+                .collect(),
         }
     }
 
     fn set_rescan(&mut self) {
         self.rescan = true;
         self.paths.clear();
+        self.excluded_dirs.clear();
     }
 
     fn relative(&self, path: &Path) -> Option<String> {
@@ -169,6 +188,24 @@ fn is_relevant(rel: &str) -> bool {
         }
     }
     true
+}
+
+/// The folder holding `rel` when `rel` lies inside an excluded folder such as
+/// `dist` (`dist/app.js` gives `dist`). `None` for everything else, and for
+/// paths in `.git` or our own temp files, which are never shown.
+fn excluded_parent(rel: &str) -> Option<&str> {
+    let (parent, name) = rel.rsplit_once('/')?;
+    if name.starts_with(".galaxy-") && name.ends_with(".tmp") {
+        return None;
+    }
+    let mut excluded = false;
+    for part in parent.split('/') {
+        if part == ".git" {
+            return None;
+        }
+        excluded |= DEFAULT_EXCLUDES.contains(&part);
+    }
+    excluded.then_some(parent)
 }
 
 /// Watches one workspace until dropped. `sink` runs on the watcher's own
@@ -264,6 +301,7 @@ mod tests {
                 paths: vec!["a.txt".into(), "src/b.rs".into()],
                 rescan: false,
                 git_changed: false,
+                excluded_dirs: vec![],
             }
         );
         assert!(b.is_empty(), "take starts a new batch");
@@ -291,6 +329,46 @@ mod tests {
     }
 
     #[test]
+    fn excluded_folders_report_only_their_directories() {
+        let mut b = batcher();
+        for p in [
+            "/w/dist/app.js",
+            "/w/dist/app.js.map",
+            "/w/target/debug/deps/a.o",
+            "/w/node_modules/pkg/index.js",
+            "/w/.git/objects/ab/cd",
+            "/w/dist/.galaxy-ab12.tmp",
+            "/w/src/ok.rs",
+        ] {
+            b.push(Path::new(p));
+        }
+        let batch = b.take();
+        assert_eq!(batch.paths, ["src/ok.rs"]);
+        assert_eq!(
+            batch.excluded_dirs,
+            ["dist", "node_modules/pkg", "target/debug/deps"]
+        );
+        // The excluded folder itself is an ordinary path.
+        b.push(Path::new("/w/dist"));
+        let batch = b.take();
+        assert_eq!(batch.paths, ["dist"]);
+        assert!(batch.excluded_dirs.is_empty());
+    }
+
+    #[test]
+    fn excluded_directories_are_capped_and_cleared_by_rescan() {
+        let mut b = batcher();
+        for i in 0..MAX_EXCLUDED_DIRS + 50 {
+            b.push(Path::new(&format!("/w/target/d{i}/f")));
+        }
+        assert_eq!(b.take().excluded_dirs.len(), MAX_EXCLUDED_DIRS);
+        b.push(Path::new("/w/dist/a.js"));
+        b.add(Err(notify::Error::generic("overflow")));
+        let batch = b.take();
+        assert!(batch.rescan && batch.excluded_dirs.is_empty());
+    }
+
+    #[test]
     fn git_lock_files_do_not_signal_a_git_change() {
         let mut b = batcher();
         for p in ["/w/.git/index.lock", "/w/.git/refs/heads/main.lock"] {
@@ -312,6 +390,7 @@ mod tests {
                 paths: vec![],
                 rescan: true,
                 git_changed: false,
+                excluded_dirs: vec![],
             }
         );
 
