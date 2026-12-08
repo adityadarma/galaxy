@@ -393,6 +393,9 @@ fn output_within(mut cmd: Command, limit: Duration) -> io::Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Read-only commands such as `status` must not take `index.lock` to
+        // refresh the index: the watcher would see it as a Git change.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         // Nothing here can answer an editor: take the default message.
         .env("GIT_EDITOR", "true")
         .env("GIT_SEQUENCE_EDITOR", "true")
@@ -1564,7 +1567,10 @@ pub fn read_status(root: &Path) -> io::Result<Option<GitStatus>> {
         .head_name()
         .map_err(io::Error::other)?
         .map(|name| name.shorten().to_string());
+    // `status` would otherwise take `index.lock` to refresh the index; the
+    // watcher reports that as a Git change and triggers the next status.
     let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "-C",
             &root.to_string_lossy(),

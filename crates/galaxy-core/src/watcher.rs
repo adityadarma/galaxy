@@ -104,7 +104,12 @@ impl Batcher {
             return self.set_rescan();
         }
         if rel == ".git" || rel.starts_with(".git/") {
-            self.git_changed = true;
+            // Git creates and removes `*.lock` files around every write. The
+            // write itself (a rename onto `index`, `HEAD`, a ref) is reported
+            // separately, so the lock files only cause refresh loops.
+            if !rel.ends_with(".lock") {
+                self.git_changed = true;
+            }
             return;
         }
         if !is_relevant(&rel) {
@@ -283,6 +288,17 @@ mod tests {
         b.push(Path::new("/w/build"));
         b.push(Path::new("/w/src/.galaxy-notes.md"));
         assert_eq!(b.take().paths, ["build", "src/.galaxy-notes.md"]);
+    }
+
+    #[test]
+    fn git_lock_files_do_not_signal_a_git_change() {
+        let mut b = batcher();
+        for p in ["/w/.git/index.lock", "/w/.git/refs/heads/main.lock"] {
+            b.push(Path::new(p));
+        }
+        assert!(b.is_empty());
+        b.push(Path::new("/w/.git/index"));
+        assert!(b.take().git_changed);
     }
 
     #[test]

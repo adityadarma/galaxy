@@ -640,12 +640,27 @@ fn html_highlights() -> &'static str {
 /// operator color.
 /// In a repetition (`$( .. ),*`) the `$` has no capture upstream; it takes
 /// the operator color, like the `*` or `+` that closes it.
+/// Upstream also captures every called identifier as a function, so `Some(x)`,
+/// `Ok(x)`, `Self(x)` and `None::<T>` take the function color. Capitalized
+/// names are enum variants and tuple-struct constructors, so they are left to
+/// the upstream `@constructor` rule instead.
 fn rust_highlights() -> &'static str {
+    const CALL: &str = "(call_expression\n  function: (identifier) @function)";
+    const GENERIC: &str = "(generic_function\n  function: (identifier) @function)";
     static QUERY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     QUERY.get_or_init(|| {
+        let upstream = tree_sitter_rust::HIGHLIGHTS_QUERY
+            .replace(
+                CALL,
+                "(call_expression\n  function: ((identifier) @function (#not-match? @function \"^[A-Z]\")))",
+            )
+            .replace(
+                GENERIC,
+                "(generic_function\n  function: ((identifier) @function (#not-match? @function \"^[A-Z]\")))",
+            );
         format!(
             "(identifier) @variable\n(shorthand_field_identifier) @variable\n{}\n[\"[\" \"]\"] @punctuation\n(attribute_item \"#\" @punctuation)\n(token_tree \"#\" @operator)\n(scoped_identifier path: (identifier) @type name: (identifier) @constant)\n(metavariable) @variable\n(fragment_specifier) @type\n[\"?\" \"=>\" \"->\"] @punctuation\n[\"=\" \"+=\" \"-=\" \"*=\" \"/=\" \"%=\" \"^=\" \"&=\" \"|=\" \"<<=\" \">>=\" \"+\" \"-\" \"%\" \"==\" \"!=\" \"&&\" \"||\" \"^\" \"|\" \"<<\" \">>\" \"..\" \"..=\" \"...\" \"@\"] @operator\n(unary_expression \"!\" @operator)\n(binary_expression [\"<\" \">\" \"<=\" \">=\" \"/\"] @operator)\n(token_tree \"/\" @operator)\n(token_tree [\"<\" \">\"] @operator)\n(token_repetition \"$\" @operator)\n(token_repetition_pattern \"$\" @operator)\n",
-            tree_sitter_rust::HIGHLIGHTS_QUERY
+            upstream
         )
     })
 }
@@ -4206,6 +4221,44 @@ mod tests {
                 "{needle}: {runs:?}"
             );
         }
+    }
+
+    #[test]
+    fn rust_variant_and_tuple_struct_calls_use_constructor_scope() {
+        let language = SyntaxLanguage::Rust;
+        let source = "struct Token(String);\nimpl Token {\n    fn make(value: Option<u8>) -> Self {\n        let _ = Some(1);\n        let _ = Ok::<u8, ()>(1);\n        let _ = None::<u8>;\n        let _ = helper(2);\n        let _ = Token::new(3);\n        Self(String::new())\n    }\n}\n";
+        let mut parser = Parser::new();
+        parser.set_language(&language.grammar()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let doc = Document::from_text(source);
+        let runs = style_runs_for_viewport(&doc, &tree, language, 0, 12);
+        let winning = |line: usize, needle: &str, nth: usize| {
+            let column = source
+                .lines()
+                .nth(line)
+                .unwrap()
+                .match_indices(needle)
+                .nth(nth)
+                .unwrap()
+                .0;
+            runs.iter()
+                .filter(|run| run.line == line && run.start <= column && column < run.end)
+                .next_back()
+                .map(|run| run.scope)
+        };
+
+        for (line, needle) in [(3, "Some"), (4, "Ok"), (5, "None"), (8, "Self")] {
+            assert_eq!(
+                winning(line, needle, 0),
+                Some(HighlightScope::Constructor),
+                "{needle}: {runs:?}"
+            );
+        }
+        assert_eq!(winning(6, "helper", 0), Some(HighlightScope::Function));
+        assert_eq!(winning(7, "new", 0), Some(HighlightScope::Function));
+        assert_eq!(winning(7, "Token", 0), Some(HighlightScope::Type));
+        assert_eq!(winning(8, "new", 0), Some(HighlightScope::Function));
+        assert_eq!(winning(2, "Self", 0), Some(HighlightScope::Type));
     }
 
     #[test]

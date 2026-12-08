@@ -1516,7 +1516,8 @@ impl RustEngine {
                 column: declaration.column,
             }];
         }
-        self.resolve(path, &name, cursor_byte(text, line, column))
+        let resolved: Vec<Target> = self
+            .resolve(path, &name, cursor_byte(text, line, column))
             .into_iter()
             .map(|item| {
                 let target = self
@@ -1529,7 +1530,82 @@ impl RustEngine {
                 }
             })
             .take(MAX_ITEMS)
-            .collect()
+            .collect();
+        if resolved.is_empty()
+            && let Some(declaration) = self.implicit_declaration(path, text, &name, byte)
+        {
+            return vec![Target {
+                path: declaration.path,
+                line: declaration.line,
+                column: declaration.column,
+            }];
+        }
+        resolved
+    }
+
+    /// Names that no declaration in the workspace defines: the prelude
+    /// variants `Some`, `None`, `Ok` and `Err`, and `Self` inside an `impl`
+    /// or `trait`. Only consulted after normal resolution found nothing, so a
+    /// user-defined item with the same name always wins.
+    fn implicit_declaration(
+        &self,
+        path: &Path,
+        text: &str,
+        name: &str,
+        at: usize,
+    ) -> Option<Declaration> {
+        let before = text.get(..at)?;
+        let word_start = before
+            .char_indices()
+            .rev()
+            .find(|(_, character)| !is_ident(*character))
+            .map_or(0, |(offset, character)| offset + character.len_utf8());
+        let qualifier = text[..word_start].strip_suffix("::").map(|prefix| {
+            prefix
+                .rsplit(|character: char| !is_ident(character))
+                .next()
+                .unwrap_or("")
+        });
+        match name {
+            "Self" if qualifier.is_none() => self.self_type_declaration(path, text, at),
+            "Some" | "None" if matches!(qualifier, None | Some("Option")) => {
+                let signature = if name == "Some" {
+                    "Option::Some(T)"
+                } else {
+                    "Option::None"
+                };
+                prelude_variant("Option", name, signature)
+            }
+            "Ok" | "Err" if matches!(qualifier, None | Some("Result")) => {
+                let signature = if name == "Ok" {
+                    "Result::Ok(T)"
+                } else {
+                    "Result::Err(E)"
+                };
+                prelude_variant("Result", name, signature)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type a `Self` refers to: the type of the surrounding `impl`, or
+    /// the surrounding `trait` itself.
+    fn self_type_declaration(&self, path: &Path, text: &str, at: usize) -> Option<Declaration> {
+        let tree = parse_tree(text)?;
+        let node = tree.root_node().descendant_for_byte_range(at, at)?;
+        let owner = impl_for_member(node, text)?;
+        if STD_TYPES.contains(&owner.as_str()) {
+            return std_type_source(&owner)
+                .and_then(|source| std_type_declaration(&source, &owner));
+        }
+        self.resolve_nonlocal(path, &owner)
+            .into_iter()
+            .find(|item| {
+                matches!(
+                    item.kind,
+                    ItemKind::Class | ItemKind::Enum | ItemKind::Interface | ItemKind::Trait
+                )
+            })
     }
 
     /// A `register` function synthesized from `bylait::core::configs!` should
@@ -1610,10 +1686,17 @@ impl RustEngine {
         let byte = cursor_byte(text, line, column);
         let declaration = if STD_TYPES.contains(&name.as_str()) {
             std_type_source(&name).and_then(|path| std_type_declaration(&path, &name))
-        } else if let Some((ty, _)) = std_member_access(text, byte, &name) {
-            self.resolve_std_member(&ty, &name).into_iter().next()
+        } else if let Some(declaration) = std_member_access(text, byte, &name)
+            .and_then(|(ty, _)| self.resolve_std_member(&ty, &name).into_iter().next())
+        {
+            Some(declaration)
+        } else if let Some(declaration) = std_derive_declaration(text, byte, &name) {
+            Some(declaration)
         } else {
-            self.resolve(path, &name, byte).into_iter().next()
+            self.resolve(path, &name, byte)
+                .into_iter()
+                .next()
+                .or_else(|| self.implicit_declaration(path, text, &name, byte))
         }?;
         Some(HoverResult {
             markdown: format!("```rust\n{}\n```", declaration.signature),
@@ -2645,6 +2728,12 @@ impl RustEngine {
         let Some(name) = target.last() else {
             return Vec::new();
         };
+        if let [first, _] = target
+            && first == "proc_macro"
+            && self.dependency_for(path, first).is_none()
+        {
+            return proc_macro_item(name).into_iter().collect();
+        }
         let current_crate = self.crate_for(path);
         let current = self.module_for(path);
         // `target` always has a final declaration name here. Its intermediate
@@ -3375,7 +3464,10 @@ fn cargo_packages(root: &Path) -> Vec<CargoPackage> {
     while next < cached.len() && cached.len() < MAX_REEXPORTED_PACKAGES {
         let package = cached[next].clone();
         next += 1;
-        for dependency in reexported_dependencies(&package) {
+        let lib_name = |dependency: &CargoDependency| {
+            cached_package(dependency, &locked).and_then(|found| found.lib_name)
+        };
+        for dependency in reexported_dependencies(&package, &lib_name) {
             if let Some(found) = cached_package(&dependency, &locked)
                 && !packages.iter().any(|known| known.root == found.root)
                 && !cached.iter().any(|known| known.root == found.root)
@@ -3467,7 +3559,14 @@ fn rust_files_under(directory: &Path, out: &mut Vec<PathBuf>, depth: usize) {
 
 /// Registry dependencies that `package` re-exports with a top-level
 /// `pub use dependency...;` in one of its target roots.
-fn reexported_dependencies(package: &CargoPackage) -> Vec<CargoDependency> {
+///
+/// A `pub use` path names the dependency's library target, which can differ
+/// from its package name (`inertia-laravel-rust` is `::inertia`). `lib_name`
+/// resolves that name for dependencies the package name did not match.
+fn reexported_dependencies(
+    package: &CargoPackage,
+    lib_name: &dyn Fn(&CargoDependency) -> Option<String>,
+) -> Vec<CargoDependency> {
     let mut names = HashSet::new();
     let mut files: Vec<PathBuf> = package
         .targets
@@ -3490,22 +3589,41 @@ fn reexported_dependencies(package: &CargoPackage) -> Vec<CargoDependency> {
             let Some(rest) = line.trim_start().strip_prefix("pub use ") else {
                 continue;
             };
-            let name: String = rest.chars().take_while(|c| is_ident(*c)).collect();
+            let name: String = rest
+                .trim_start_matches("::")
+                .chars()
+                .take_while(|c| is_ident(*c))
+                .collect();
             if !name.is_empty() {
                 names.insert(name);
             }
         }
     }
-    package
+    let (mut found, unmatched): (Vec<_>, Vec<_>) = package
         .dependencies
         .iter()
         .filter(|dependency| dependency.path.is_none() && !dependency.git)
-        .filter(|dependency| {
+        .cloned()
+        .partition(|dependency| {
             names.contains(&dependency.package)
                 || names.contains(&dependency.name.replace('-', "_"))
-        })
-        .cloned()
-        .collect()
+        });
+    let claimed = |name: &String| {
+        matches!(
+            name.as_str(),
+            "crate" | "self" | "super" | "std" | "core" | "alloc"
+        ) || found
+            .iter()
+            .any(|dependency| dependency.package == *name || dependency.name == *name)
+    };
+    if names.iter().any(|name| !claimed(name)) {
+        let renamed: Vec<_> = unmatched
+            .into_iter()
+            .filter(|dependency| lib_name(dependency).is_some_and(|lib| names.contains(&lib)))
+            .collect();
+        found.extend(renamed);
+    }
+    found
 }
 
 fn cargo_package(root: &Path) -> Option<CargoPackage> {
@@ -6669,6 +6787,26 @@ fn std_type_declaration(path: &Path, ty: &str) -> Option<Declaration> {
     })
 }
 
+/// A variant of a prelude enum (`Option`, `Result`) in the `rust-src` sources,
+/// shown under a short signature instead of the attribute-laden source text.
+fn prelude_variant(owner: &str, name: &str, signature: &str) -> Option<Declaration> {
+    let source = std_type_source(owner)?;
+    let declaration = std_type_declaration(&source, owner)?;
+    let text = std::fs::read_to_string(&source).ok()?;
+    let mut variant = enum_variant_declarations(&declaration, &text, name)
+        .into_iter()
+        .next()?;
+    variant.signature = signature.to_owned();
+    Some(variant)
+}
+
+/// `proc_macro` ships with the toolchain and is not a Cargo dependency, so
+/// `proc_macro::TokenStream` is found in the `rust-src` sources instead.
+fn proc_macro_item(name: &str) -> Option<Declaration> {
+    let path = rust_source_file("proc_macro/src/lib.rs")?;
+    std_type_declaration(&path, name)
+}
+
 fn std_type_target(path: &Path, ty: &str, line: usize, signature: &str) -> Declaration {
     Declaration {
         name: ty.to_owned(),
@@ -8548,6 +8686,62 @@ impl Migrator {\n\
     }
 
     #[test]
+    fn derive_traits_have_hover_and_goto_definition() {
+        if rust_source_file("core/src/clone.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/derive-hover.rs");
+        let source =
+            "#[derive(Debug, Clone)]\npub struct Sentry {\n    pub dsn: Option<String>,\n}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+
+        for (name, trait_name) in [("Debug", "trait Debug"), ("Clone", "trait Clone")] {
+            let column = source.find(name).unwrap() as u32 + 1;
+            let definition = engine.definition(path, source, 0, column);
+            assert_eq!(definition.len(), 1, "{name}: {definition:?}");
+            let hover = engine.hover(path, source, 0, column).unwrap();
+            assert!(hover.markdown.contains(trait_name), "{}", hover.markdown);
+            assert_eq!((hover.line, hover.start_column), (0, column - 1));
+        }
+    }
+
+    #[test]
+    fn proc_macro_types_goto_definition_from_use_and_signature() {
+        if rust_source_file("proc_macro/src/lib.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/proc-macro.rs");
+        let source = "use proc_macro::TokenStream;\nuse proc_macro2::TokenStream as Other;\n#[proc_macro_attribute]\npub fn listener(args: TokenStream) -> TokenStream { args }\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        let column = |line: usize, needle: &str, nth: usize| {
+            source
+                .lines()
+                .nth(line)
+                .unwrap()
+                .match_indices(needle)
+                .nth(nth)
+                .unwrap()
+                .0 as u32
+                + 1
+        };
+
+        for (line, nth) in [(0, 0), (3, 0), (3, 1)] {
+            let column = column(line as usize, "TokenStream", nth);
+            let targets = engine.definition(path, source, line, column);
+            assert_eq!(targets.len(), 1, "{line}:{nth} {targets:?}");
+            assert!(
+                targets[0].path.ends_with("proc_macro/src/lib.rs"),
+                "{targets:?}"
+            );
+        }
+
+        let other = engine.definition(path, source, 1, column(1, "TokenStream", 0));
+        assert!(other.is_empty(), "{other:?}");
+    }
+
+    #[test]
     fn standard_library_types_goto_definition() {
         let path = Path::new("/tmp/std-return.rs");
         let cases = [
@@ -9494,9 +9688,56 @@ impl Migrator {\n\
             selected_features: HashSet::new(),
             indexed: true,
         };
-        let found = reexported_dependencies(&package);
+        let found = reexported_dependencies(&package, &|_| None);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].package, "sea_query");
+    }
+
+    #[test]
+    fn reexported_dependencies_match_renamed_library_targets() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("src/lib.rs"),
+            "pub use ::inertia::{Props, props};\npub use ::serde_json::Value;\n",
+        )
+        .unwrap();
+        let dependency = |name: &str| CargoDependency {
+            name: name.into(),
+            package: name.into(),
+            version: None,
+            path: None,
+            git: false,
+            optional: false,
+            default_features: true,
+            features: HashSet::new(),
+        };
+        let package = CargoPackage {
+            name: "host".into(),
+            lib_name: None,
+            root: root.path().to_path_buf(),
+            targets: vec![CargoTarget {
+                name: "host".into(),
+                source_root: root.path().join("src"),
+                root: root.path().join("src/lib.rs"),
+            }],
+            dependencies: vec![
+                dependency("inertia_laravel_rust"),
+                dependency("serde_json"),
+                dependency("serde"),
+            ],
+            selected_features: HashSet::new(),
+            indexed: true,
+        };
+        let lib = |dependency: &CargoDependency| {
+            (dependency.package == "inertia_laravel_rust").then(|| "inertia".to_owned())
+        };
+        let mut found: Vec<_> = reexported_dependencies(&package, &lib)
+            .into_iter()
+            .map(|dependency| dependency.package)
+            .collect();
+        found.sort();
+        assert_eq!(found, ["inertia_laravel_rust", "serde_json"]);
     }
 
     #[test]
@@ -11183,6 +11424,55 @@ impl Migrator {\n\
             assert_eq!(into.len(), 1);
             assert!(into[0].path.ends_with("core/src/convert/mod.rs"));
             assert_eq!(into[0].line, 457);
+        }
+    }
+
+    #[test]
+    fn prelude_variants_and_self_have_definition_and_hover() {
+        if rust_source_file("core/src/option.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/prelude-variants.rs");
+        let source = "struct Token(String);\nimpl From<String> for Token {\n    fn from(token: String) -> Self {\n        Self(token)\n    }\n}\nfn a() -> Option<u8> { Some(1) }\nfn b() -> Option<u8> { None }\nfn c() -> Result<u8, ()> { Ok(1) }\nfn d() -> Result<u8, ()> { Err(()) }\nfn e() { let _ = None::<u8>; }\nfn f() { let _ = Option::Some(1); }\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        let column = |line: u32, needle: &str| {
+            source
+                .lines()
+                .nth(line as usize)
+                .unwrap()
+                .rfind(needle)
+                .unwrap() as u32
+                + 1
+        };
+
+        for (line, needle, file) in [
+            (6, "Some", "core/src/option.rs"),
+            (7, "None", "core/src/option.rs"),
+            (10, "None", "core/src/option.rs"),
+            (11, "Some", "core/src/option.rs"),
+            (8, "Ok", "core/src/result.rs"),
+            (9, "Err", "core/src/result.rs"),
+        ] {
+            let targets = engine.definition(path, source, line, column(line, needle));
+            assert_eq!(targets.len(), 1, "{needle}: {targets:?}");
+            assert!(targets[0].path.ends_with(file), "{needle}: {targets:?}");
+            let hover = engine
+                .hover(path, source, line, column(line, needle))
+                .unwrap();
+            assert!(hover.markdown.contains(needle), "{}", hover.markdown);
+        }
+
+        for line in [2, 3] {
+            let targets = engine.definition(path, source, line, column(line, "Self"));
+            assert_eq!(
+                targets
+                    .iter()
+                    .map(|t| (t.path.as_path(), t.line))
+                    .collect::<Vec<_>>(),
+                [(path, 0)],
+                "line {line}"
+            );
         }
     }
 
