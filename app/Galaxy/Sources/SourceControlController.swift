@@ -595,6 +595,8 @@ final class SourceControlController: NSObject, NSTableViewDataSource, NSTableVie
     var onOpenDiff: ((String, Bool) -> Void)?
     var onRefresh: (() -> Void)?
     var onMessage: ((String) -> Void)?
+    /// Called when a pull, push, sync or commit starts and ends.
+    var onBusyChange: ((Bool) -> Void)?
     /// Called whenever `canCommit` may have changed.
     var onCanCommitChange: ((Bool) -> Void)?
 
@@ -1128,6 +1130,17 @@ final class SourceControlController: NSObject, NSTableViewDataSource, NSTableVie
         }
     }
 
+    /// Pulls with rebase, then pushes; the status bar's sync button.
+    func sync() {
+        guard let root = workspace?.root() else { return }
+        performGitOperation("Syncing…", success: "Sync complete") { _ in
+            if let failure = Self.gitFailure(Self.runGit(root: root, args: ["pull", "--rebase"])) {
+                return GitOperationResult(failure: failure)
+            }
+            return GitOperationResult(failure: Self.gitFailure(Self.runGit(root: root, args: ["push"])))
+        }
+    }
+
     private func commitThenNetwork(sync: Bool) {
         guard let root = workspace?.root(), canCommit else {
             if workspace != nil, !isPerformingGitOperation { onMessage?("No staged changes to commit") }
@@ -1175,11 +1188,13 @@ final class SourceControlController: NSObject, NSTableViewDataSource, NSTableVie
         isPerformingGitOperation = true
         splitCommitButton.setLoading(true, title: title)
         updateCommitButtonState()
+        onBusyChange?(true)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = operation(workspace)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isPerformingGitOperation = false
+                self.onBusyChange?(false)
                 self.splitCommitButton.setLoading(false)
                 if Self.shouldClearCommitMessage(current: self.messageContainer.text,
                                                  submitted: submittedMessage, didCommit: result.didCommit) {

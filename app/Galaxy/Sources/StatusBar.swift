@@ -8,6 +8,113 @@ final class StatusBarGitButton: NSButton {
     }
 }
 
+/// Error and warning counts in one rounded pill; clicking opens the Problems panel.
+@MainActor
+final class StatusBarProblemsButton: NSButton {
+    private let errorIcon = NSImageView()
+    private let errorCount = NSTextField(labelWithString: "0")
+    private let warningIcon = NSImageView()
+    private let warningCount = NSTextField(labelWithString: "0")
+    private(set) var errors = 0
+    private(set) var warnings = 0
+    private var isHovered = false
+    private let row = NSStackView()
+    /// Padding inside the hover card. The status bar subtracts it from the
+    /// gaps on either side, so the icons sit as far apart as their neighbours.
+    static let inset: CGFloat = 4
+    /// Height of the hover card: room above and below the 14 pt icons, inside
+    /// the 24 pt status bar.
+    static let height: CGFloat = 18
+
+    /// The size of the icons and counts; an empty button title adds nothing.
+    override var intrinsicContentSize: NSSize { NSSize(width: row.fittingSize.width, height: Self.height) }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        title = ""
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        setAccessibilityIdentifier("status-problems")
+        setAccessibilityLabel("Problems")
+
+        for (icon, symbol) in [(errorIcon, "xmark.circle"), (warningIcon, "exclamationmark.triangle")] {
+            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+            icon.contentTintColor = .secondaryLabelColor
+        }
+        for label in [errorCount, warningCount] {
+            label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            label.textColor = .secondaryLabelColor
+        }
+        row.setViews([errorIcon, errorCount, warningIcon, warningCount], in: .leading)
+        row.spacing = 3
+        row.setCustomSpacing(8, after: errorCount)
+        row.edgeInsets = NSEdgeInsets(top: 0, left: Self.inset, bottom: 0, right: Self.inset)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+            heightAnchor.constraint(equalToConstant: Self.height),
+        ])
+        show(errors: 0, warnings: 0)
+        refreshBackground()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// The icons and counts are plain subviews; the button takes every click.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshBackground()
+    }
+
+    func show(errors: Int, warnings: Int) {
+        self.errors = errors
+        self.warnings = warnings
+        errorCount.stringValue = "\(errors)"
+        warningCount.stringValue = "\(warnings)"
+        invalidateIntrinsicContentSize()
+        let text = "\(errors) \(errors == 1 ? "error" : "errors"), \(warnings) \(warnings == 1 ? "warning" : "warnings")"
+        toolTip = text
+        setAccessibilityValue(text)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self, userInfo: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshBackground()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshBackground()
+    }
+
+    /// Plain like its neighbours; the rounded card shows only under the pointer.
+    private func refreshBackground() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = isHovered
+                ? NSColor.labelColor.withAlphaComponent(0.08).cgColor
+                : NSColor.clear.cgColor
+        }
+    }
+}
+
 /// Bottom status bar: a message on the left, document facts (cursor,
 /// indentation, line ending, encoding) on the right.
 @MainActor
@@ -16,6 +123,12 @@ final class StatusBar: NSView {
     let largeFileBadge = NSTextField(labelWithString: "Large file")
     let git = StatusBarGitButton(title: "", target: nil, action: nil)
     var onGitClick: (() -> Void)?
+    /// Pulls, then pushes; shown beside the branch.
+    let gitSync = NSButton()
+    var onGitSyncClick: (() -> Void)?
+    /// Error and warning counts of the workspace.
+    let problems = StatusBarProblemsButton()
+    var onProblemsClick: (() -> Void)?
     /// Opens the Git Graph tab of the bottom panel; shown beside the branch.
     let gitGraph = NSButton()
     var onGitGraphClick: (() -> Void)?
@@ -62,6 +175,21 @@ final class StatusBar: NSView {
         git.target = self
         git.action = #selector(gitClicked(_:))
 
+        gitSync.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "Sync Changes")?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+        gitSync.imagePosition = .imageOnly
+        gitSync.isBordered = false
+        gitSync.contentTintColor = .secondaryLabelColor
+        gitSync.toolTip = "Sync Changes (pull, then push)"
+        gitSync.setAccessibilityLabel("Sync Changes")
+        gitSync.setAccessibilityIdentifier("status-git-sync")
+        gitSync.target = self
+        gitSync.action = #selector(gitSyncClicked(_:))
+        gitSync.isHidden = true
+
+        problems.target = self
+        problems.action = #selector(problemsClicked(_:))
+
         gitGraph.image = NSImage(systemSymbolName: "point.3.connected.trianglepath.dotted",
                                  accessibilityDescription: "Git Graph")?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
@@ -85,8 +213,11 @@ final class StatusBar: NSView {
         language.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(languageClicked(_:))))
         indent.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(indentClicked(_:))))
 
-        let left = NSStackView(views: [git, gitGraph, workspaceScan, message, largeFileBadge])
+        let left = NSStackView(views: [git, gitSync, problems, gitGraph, workspaceScan, message, largeFileBadge])
         left.spacing = 8
+        left.setCustomSpacing(4, after: git)
+        left.setCustomSpacing(8 - StatusBarProblemsButton.inset, after: gitSync)
+        left.setCustomSpacing(8 - StatusBarProblemsButton.inset, after: problems)
         notifications.isBordered = false
         notifications.imagePosition = .imageOnly
         notifications.contentTintColor = .secondaryLabelColor
@@ -159,16 +290,18 @@ final class StatusBar: NSView {
             git.stringValue = ""
             git.image = nil
             gitGraph.isHidden = true
+            gitSync.isHidden = true
             return
         }
         gitGraph.isHidden = false
+        gitSync.isHidden = false
         git.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: "Git branch")?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
         git.imagePosition = .imageLeading
         git.imageHugsTitle = true
         git.imageScaling = .scaleNone
         git.contentTintColor = .secondaryLabelColor
-        let text = branch
+        let text = changedCount > 0 ? "\(branch)*" : branch
         git.title = text
         git.stringValue = text
         git.toolTip = branch
@@ -234,6 +367,18 @@ final class StatusBar: NSView {
 
     @objc private func gitClicked(_ sender: Any?) { onGitClick?() }
     @objc private func gitGraphClicked(_ sender: Any?) { onGitGraphClick?() }
+    @objc private func gitSyncClicked(_ sender: Any?) { onGitSyncClick?() }
+    @objc private func problemsClicked(_ sender: Any?) { onProblemsClick?() }
+
+    func showProblems(errors: Int, warnings: Int) {
+        problems.show(errors: errors, warnings: warnings)
+    }
+
+    /// Disabled while a pull or push runs, so a second click cannot start another.
+    func setGitBusy(_ busy: Bool) {
+        gitSync.isEnabled = !busy
+        gitSync.toolTip = busy ? "Syncing…" : "Sync Changes (pull, then push)"
+    }
     @objc private func languageClicked(_ sender: Any?) { onLanguageClick?() }
     @objc private func indentClicked(_ sender: Any?) { onIndentClick?() }
     @objc private func notificationsClicked(_ sender: Any?) { onNotificationsClick?() }

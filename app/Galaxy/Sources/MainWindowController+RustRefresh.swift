@@ -36,9 +36,11 @@ extension MainWindowController {
         rustGeneratedSourceRefresh = (root, requestID, false)
         statusLabel.stringValue = "Refreshing Rust generated sources... Run Refresh Generated Rust Sources again to cancel."
         bridge.refreshGeneratedRustSources(root: root) { [weak self, weak workspace] result in
-            guard let self, let workspace, self.workspace === workspace,
-                  self.rustGeneratedSourceRefresh?.id == requestID else { return }
+            guard let self, self.rustGeneratedSourceRefresh?.id == requestID else { return }
+            // Release the slot even when the workspace changed meanwhile, or no
+            // later refresh can start.
             self.rustGeneratedSourceRefresh = nil
+            guard let workspace, self.workspace === workspace else { return }
             self.statusLabel.stringValue = result.message
             self.bridge.pollAnalysis()
             self.scheduleParameterHints(after: 0)
@@ -58,17 +60,24 @@ extension MainWindowController {
         }
         let item = DispatchWorkItem { [weak self, weak workspace] in
             guard let self, let workspace, self.workspace === workspace,
-                  self.rustCompilerRefreshGeneration == generation,
-                  self.rustGeneratedSourceRefresh == nil else { return }
+                  self.rustCompilerRefreshGeneration == generation else { return }
             self.rustCompilerRefreshWorkItem = nil
+            guard self.rustGeneratedSourceRefresh == nil else {
+                // The run canceled by this save is still stopping. Try again
+                // once it has released the slot, instead of skipping the check.
+                self.scheduleRustCompilerRefresh(afterSaving: doc)
+                return
+            }
             let requestID = UUID()
             self.rustGeneratedSourceRefresh = (root, requestID, true)
             self.statusLabel.stringValue = "Rust: checking after save..."
             self.bridge.refreshGeneratedRustSources(root: root, source: doc.path()) { [weak self, weak workspace] result in
-                guard let self, let workspace, self.workspace === workspace,
-                      self.rustCompilerRefreshGeneration == generation,
-                      self.rustGeneratedSourceRefresh?.id == requestID else { return }
+                guard let self, self.rustGeneratedSourceRefresh?.id == requestID else { return }
+                // A newer save bumps the generation while this run is canceled.
+                // The slot must still be released, or every later check is skipped.
                 self.rustGeneratedSourceRefresh = nil
+                guard let workspace, self.workspace === workspace,
+                      self.rustCompilerRefreshGeneration == generation else { return }
                 self.statusLabel.stringValue = result.message
                 self.bridge.pollAnalysis()
                 self.scheduleParameterHints(after: 0)

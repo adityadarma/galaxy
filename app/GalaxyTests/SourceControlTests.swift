@@ -401,6 +401,33 @@ final class SourceControlTests: XCTestCase {
         XCTAssertEqual(button.mainButton.accessibilityLabel(), "Commit")
     }
 
+    func testFailedStatusBarSyncClearsItsProgressText() throws {
+        // No remote, so `git pull --rebase` fails.
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("galaxy-sync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.arguments = ["init", "-q", folder.path]
+        try git.run()
+        git.waitUntilExit()
+
+        let controller = MainWindowController(bridge: CoreBridge())
+        controller.showWindow(nil)
+        defer { controller.window?.orderOut(nil) }
+        try controller.openWorkspace(at: folder)
+        controller.statusBar.onGitSyncClick?()
+        XCTAssertEqual(controller.statusLabel.stringValue, MainWindowController.gitSyncProgress)
+        let deadline = Date().addingTimeInterval(10)
+        while controller.sourceControl.isPerformingGitOperation, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertFalse(controller.sourceControl.isPerformingGitOperation)
+        XCTAssertNotEqual(controller.statusLabel.stringValue, MainWindowController.gitSyncProgress)
+        XCTAssertTrue(controller.statusBar.gitSync.isEnabled)
+    }
+
     func testCommandShiftFOpensSidebarSearchSeededWithSelection() {
         let controller = MainWindowController(bridge: CoreBridge())
         controller.showWindow(nil)

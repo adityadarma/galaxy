@@ -1069,6 +1069,12 @@ impl RustEngine {
         self.ready
     }
 
+    /// Source files of the static index, for callers that diagnose a project
+    /// again after its files changed.
+    pub fn indexed_files(&self) -> Vec<PathBuf> {
+        self.files.clone()
+    }
+
     /// Applies source-file watcher changes without rediscovering Cargo roots.
     /// Cargo metadata changes can alter every module and require `build`.
     pub fn apply_disk_changes(&mut self, paths: &[PathBuf]) -> bool {
@@ -2043,7 +2049,13 @@ impl RustEngine {
                     }
                     return Some(self.resolve_nonlocal(path, segment));
                 }
-                let declarations = self.resolve_path(path, &target);
+                let role = if end < scoped_text.len() {
+                    SegmentRole::Module
+                } else {
+                    SegmentRole::Value
+                };
+                let declarations =
+                    self.resolve_path_as(path, &target, role, &mut HashSet::new(), 0);
                 if !declarations.is_empty() {
                     return Some(declarations);
                 }
@@ -2087,7 +2099,12 @@ impl RustEngine {
         if target.len() < 2 {
             return None;
         }
-        let declarations = self.resolve_path(path, &target);
+        let role = if bytes[end..].starts_with(b"::") {
+            SegmentRole::Module
+        } else {
+            SegmentRole::Value
+        };
+        let declarations = self.resolve_path_as(path, &target, role, &mut HashSet::new(), 0);
         if !declarations.is_empty() {
             return Some(declarations);
         }
@@ -2713,12 +2730,26 @@ impl RustEngine {
         self.resolve_path_bounded(path, target, &mut HashSet::new(), 0)
     }
 
-    /// Follow only explicit public re-export edges. This makes aliases usable
-    /// without treating macro output or private imports as declarations.
     fn resolve_path_bounded(
         &self,
         path: &Path,
         target: &[String],
+        seen: &mut HashSet<(String, Vec<String>, String)>,
+        depth: usize,
+    ) -> Vec<Declaration> {
+        self.resolve_path_as(path, target, SegmentRole::Any, seen, depth)
+    }
+
+    /// Follow only explicit public re-export edges. This makes aliases usable
+    /// without treating macro output or private imports as declarations.
+    /// `role` picks between a module and a same-named item (`pub mod
+    /// non_blocking;` next to `pub fn non_blocking`) when the path alone
+    /// cannot tell.
+    fn resolve_path_as(
+        &self,
+        path: &Path,
+        target: &[String],
+        role: SegmentRole,
         seen: &mut HashSet<(String, Vec<String>, String)>,
         depth: usize,
     ) -> Vec<Declaration> {
@@ -2783,7 +2814,7 @@ impl RustEngine {
                     // `use oikos::core::env::{self};` then `env::string`.
                     let mut expanded = binding.target;
                     expanded.extend_from_slice(&target[1..]);
-                    return self.resolve_path_bounded(path, &expanded, seen, depth + 1);
+                    return self.resolve_path_as(path, &expanded, role, seen, depth + 1);
                 } else {
                     let mut module = current;
                     module.extend_from_slice(&target[..target.len() - 1]);
@@ -2809,10 +2840,25 @@ impl RustEngine {
         }
         // `macro_rules! abort` and `fn abort` can share a module. A path
         // outside a macro invocation names the function.
-        let items: Vec<_> = matches
+        let mut items: Vec<_> = matches
             .iter()
             .filter(|item| !item.signature.starts_with("macro_rules!"))
             .collect();
+        if items.len() > 1 && role != SegmentRole::Any {
+            // A segment followed by `::` names the module, the last one the
+            // function, type or constant.
+            let wanted: Vec<_> = items
+                .iter()
+                .copied()
+                .filter(|item| {
+                    (item.kind == ItemKind::Class && is_module_signature(&item.signature))
+                        == (role == SegmentRole::Module)
+                })
+                .collect();
+            if !wanted.is_empty() {
+                items = wanted;
+            }
+        }
         if let [item] = items.as_slice() {
             return vec![(*item).clone()];
         }
@@ -3517,6 +3563,16 @@ fn separate_shadowed_dependencies(packages: &mut [CargoPackage], local: usize) {
             }
         }
     }
+}
+
+/// What a path segment names, when it is known from the text around it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentRole {
+    Any,
+    /// Followed by `::`, so a module (or a type).
+    Module,
+    /// The last segment, so an item that is not a module.
+    Value,
 }
 
 /// True for the first line of a `mod` item, such as `pub(crate) mod http;`.
@@ -9169,6 +9225,61 @@ impl Migrator {\n\
         let abort = definition_at(&mut engine, &path, source, "abort(404)");
         assert_eq!(abort.len(), 1, "{abort:?}");
         assert_eq!(abort[0].line, 3);
+    }
+
+    #[test]
+    fn definition_prefers_module_over_same_named_function_before_a_path_segment() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        let framework = root.path().join("framework");
+        for package in [&app, &framework] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            framework.join("Cargo.toml"),
+            "[package]\nname = \"framework\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        // `tracing_appender` has both `pub mod non_blocking` and
+        // `pub fn non_blocking` at its root.
+        std::fs::write(
+            framework.join("src/lib.rs"),
+            "pub mod non_blocking;\npub fn non_blocking(writer: u8) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            framework.join("src/non_blocking.rs"),
+            "pub struct WorkerGuard;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nframework = { path = \"../framework\" }\n",
+        )
+        .unwrap();
+        let source = "use framework::non_blocking::WorkerGuard;\nfn main() {\n    framework::non_blocking(1);\n}\n";
+        let path = app.join("src/main.rs");
+        std::fs::write(&path, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+
+        let module = definition_at(&mut engine, &path, source, "non_blocking::");
+        assert_eq!(module.len(), 1, "{module:?}");
+        assert_eq!(module[0].line, 0, "{module:?}");
+        let offset = source.find("non_blocking::").unwrap();
+        let hover = engine
+            .hover(&path, source, 0, offset as u32 + 2)
+            .expect("hover on the module segment");
+        assert!(hover.markdown.contains("mod non_blocking"), "{hover:?}");
+
+        let function = definition_at(&mut engine, &path, source, "non_blocking(1)");
+        assert_eq!(function.len(), 1, "{function:?}");
+        assert_eq!(function[0].line, 1, "{function:?}");
     }
 
     #[test]

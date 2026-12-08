@@ -13,6 +13,8 @@ import os
 /// in its place.
 @MainActor
 final class MainWindowController: NSWindowController, NSWindowDelegate {
+    /// Status text while the status bar's sync button runs.
+    static let gitSyncProgress = "Syncing…"
     let bridge: CoreBridge
     let statusBar = StatusBar()
     let notificationsView = NotificationsView()
@@ -511,6 +513,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         statusBar.onGitClick = { [weak self] in self?.showGitBranchPicker() }
         statusBar.onGitGraphClick = { [weak self] in self?.toggleGitGraph(nil) }
+        statusBar.onGitSyncClick = { [weak self] in
+            guard let self, let workspace = self.workspace,
+                  !self.sourceControl.isPerformingGitOperation else { return }
+            // The Source Control view gets its workspace only when its sidebar
+            // tab opens; the status bar button works without that.
+            self.sourceControl.workspace = workspace
+            self.statusLabel.stringValue = Self.gitSyncProgress
+            self.sourceControl.sync()
+        }
+        statusBar.onProblemsClick = { [weak self] in self?.showProblemsPanel(nil) }
         statusBar.onLanguageClick = { [weak self] in self?.showPHPAnalyzerTargetMenu() }
         statusBar.onIndentClick = { [weak self] in self?.showIndentationPicker() }
         statusBar.onNotificationsClick = { [weak self] in self?.toggleNotifications(nil) }
@@ -594,6 +606,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         sourceControl.onRefresh = { [weak self] in self?.refreshGitStatus() }
         sourceControl.onCanCommitChange = { [weak self] can in self?.sectionHeader.scmCommitButton.isEnabled = can }
         sourceControl.onMessage = { [weak self] message in self?.notifyGitMessage(message) }
+        sourceControl.onBusyChange = { [weak self] busy in
+            guard let self else { return }
+            self.statusBar.setGitBusy(busy)
+            // A failure only raises a notification, so the progress text must
+            // go here; a success replaces it with its own message right after.
+            if !busy, self.statusLabel.stringValue == Self.gitSyncProgress {
+                self.statusLabel.stringValue = ""
+            }
+        }
         searchSidebar.onSearch = { [weak self] query, options in self?.searchSidebarWorkspace(query, options: options) }
         searchSidebar.onOpen = { [weak self] match in self?.openSearchSidebarMatch(match) }
         searchSidebar.onReplaceAll = { [weak self] query, replacement, options in
@@ -692,6 +713,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     self.problemsPanel.update(problems, workspaceRoot: self.workspace?.root())
                     self.problemsPanel.isHidden = self.bottomPanelTab != .problems
                     self.bottomPanelHeader.setProblemCount(problems.count)
+                    self.statusBar.showProblems(errors: problems.filter { $0.severity == 1 }.count,
+                                                warnings: problems.filter { $0.severity == 2 }.count)
                     if let document = self.activeTab?.doc {
                         let markers = problems.filter { $0.uri == "file://\(document.path())" }
                             .map { ($0.line, $0.severity) }

@@ -494,7 +494,7 @@ pub struct Core {
     /// Per open Rust file: buffer revision last checked. Rust diagnostics walk
     /// the parsed source, so repeating that work from the UI's 100 ms poll
     /// makes a newly navigated-to file stall scrolling.
-    rust_checked: Mutex<HashMap<String, u64>>,
+    rust_checked: Arc<Mutex<HashMap<String, u64>>>,
     /// Per open Dart file: buffer revision last checked for diagnostics.
     dart_checked: Mutex<HashMap<String, u64>>,
     /// Parsed disk documents and successful module resolutions used by TypeScript navigation.
@@ -523,7 +523,7 @@ impl Default for Core {
             php_checked: Mutex::new(HashMap::new()),
             typescript_checked: Mutex::new(HashMap::new()),
             typescript_checked_exports: Mutex::new(0),
-            rust_checked: Mutex::new(HashMap::new()),
+            rust_checked: Arc::new(Mutex::new(HashMap::new())),
             dart_checked: Mutex::new(HashMap::new()),
             typescript_navigation: Arc::new(Mutex::new(TypeScriptNavigationCache::default())),
             typescript_workspace_exports: Arc::new(Mutex::new(
@@ -965,6 +965,8 @@ impl Core {
             .collect();
         let dart = Arc::clone(&self.dart);
         let rust = Arc::clone(&self.rust);
+        let analysis = Arc::clone(&self.analysis);
+        let rust_checked = Arc::clone(&self.rust_checked);
         let typescript_exports = Arc::clone(&self.typescript_workspace_exports);
         let _ = std::thread::Builder::new()
             .name("workspace-index-delta".into())
@@ -990,17 +992,27 @@ impl Core {
                         .push(path);
                 }
                 for (project, paths) in rust_by_project {
-                    if let Some(engine) = rust
+                    // The map lock must be released before diagnosing: the
+                    // republish below takes it again.
+                    let engine = rust
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(&project)
-                        .cloned()
+                        .cloned();
+                    let Some(engine) = engine else {
+                        continue;
+                    };
+                    let _ = engine
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .apply_disk_changes(&paths);
                     {
-                        let _ = engine
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .apply_disk_changes(&paths);
+                        let mut analysis = analysis.lock().unwrap_or_else(|e| e.into_inner());
+                        for path in paths.iter().filter(|path| !path.exists()) {
+                            analysis.set_diagnostics(&file_uri(path), Vec::new());
+                        }
                     }
+                    republish_rust_diagnostics(&analysis, &root, &project, &rust, &rust_checked);
                 }
                 if !typescript_paths.is_empty() {
                     typescript_exports
@@ -4929,6 +4941,66 @@ fn spawn_workspace_indexing(
                 );
             }
         });
+}
+
+/// Cargo projects whose workspace diagnostics are being republished after file
+/// changes. `true` marks a change that arrived during the run.
+static RUST_DIAGNOSTICS_REFRESH: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+
+/// Diagnoses the Rust files of `project` again after watcher changes. Editing
+/// one file can add or remove a name another, unopened file uses, so every
+/// file is checked; the on-disk cache keeps unchanged files cheap. A call that
+/// arrives during a run only marks it dirty, and the running call repeats.
+fn republish_rust_diagnostics(
+    analysis: &Arc<Mutex<BuiltinStore>>,
+    root: &Path,
+    project: &Path,
+    engines: &EngineMap<RustEngine>,
+    checked: &Mutex<HashMap<String, u64>>,
+) {
+    {
+        let mut running = RUST_DIAGNOSTICS_REFRESH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(dirty) = running.get_mut(project) {
+            *dirty = true;
+            return;
+        }
+        running.insert(project.to_path_buf(), false);
+    }
+    loop {
+        let engine = engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(project)
+            .cloned();
+        let files: Vec<String> = engine
+            .map(|engine| {
+                engine
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .indexed_files()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|path| path.starts_with(root))
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        publish_workspace_rust_diagnostics(analysis, root, &files, engines, &None);
+        // Open files are diagnosed from their buffers, which may differ from
+        // the disk text just published. Check them again on the next poll.
+        checked.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut running = RUST_DIAGNOSTICS_REFRESH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match running.get_mut(project) {
+            Some(dirty) if *dirty => *dirty = false,
+            _ => {
+                running.remove(project);
+                return;
+            }
+        }
+    }
 }
 
 /// Publishes diagnostics for all Rust sources in each Cargo project below the

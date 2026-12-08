@@ -17,7 +17,7 @@ final class StatusBarTests: XCTestCase {
     func testGitStatusShowsBranchAndChangedCount() {
         let bar = StatusBar()
         bar.showGit(branch: "main", changedCount: 2)
-        XCTAssertEqual(bar.git.stringValue, "main")
+        XCTAssertEqual(bar.git.stringValue, "main*")
         bar.showGit(branch: "main", changedCount: 0)
         XCTAssertEqual(bar.git.stringValue, "main")
         bar.showGit(branch: nil, changedCount: 0)
@@ -35,6 +35,66 @@ final class StatusBarTests: XCTestCase {
         XCTAssertEqual(opened, 1)
         bar.showGit(branch: nil, changedCount: 0)
         XCTAssertTrue(bar.gitGraph.isHidden)
+    }
+
+    func testSyncButtonFollowsTheRepositoryAndBusyState() {
+        let bar = StatusBar()
+        XCTAssertTrue(bar.gitSync.isHidden, "no repository, no sync button")
+        bar.showGit(branch: "main", changedCount: 0)
+        XCTAssertFalse(bar.gitSync.isHidden)
+        var synced = 0
+        bar.onGitSyncClick = { synced += 1 }
+        bar.gitSync.performClick(nil)
+        XCTAssertEqual(synced, 1)
+        bar.setGitBusy(true)
+        XCTAssertFalse(bar.gitSync.isEnabled)
+        bar.setGitBusy(false)
+        XCTAssertTrue(bar.gitSync.isEnabled)
+        bar.showGit(branch: nil, changedCount: 0)
+        XCTAssertTrue(bar.gitSync.isHidden)
+    }
+
+    func testProblemsButtonShowsCountsAndOpensTheProblemsPanel() {
+        let bar = StatusBar()
+        XCTAssertEqual(bar.problems.errors, 0)
+        XCTAssertEqual(bar.problems.warnings, 0)
+        bar.showProblems(errors: 1, warnings: 2)
+        XCTAssertEqual(bar.problems.errors, 1)
+        XCTAssertEqual(bar.problems.warnings, 2)
+        XCTAssertEqual(bar.problems.accessibilityValue() as? String, "1 error, 2 warnings")
+        var opened = 0
+        bar.onProblemsClick = { opened += 1 }
+        bar.problems.performClick(nil)
+        XCTAssertEqual(opened, 1)
+    }
+
+    func testSyncAndProblemsSitAsFarApartAsTheirNeighbours() throws {
+        let bar = StatusBar(frame: NSRect(x: 0, y: 0, width: 900, height: Theme.statusHeight))
+        bar.showGit(branch: "develop", changedCount: 1)
+        bar.showProblems(errors: 0, warnings: 2)
+        bar.layoutSubtreeIfNeeded()
+        let syncImage = try XCTUnwrap(bar.gitSync.image)
+        let syncFrame = bar.gitSync.convert(bar.gitSync.bounds, to: bar)
+        let syncRight = syncFrame.midX + syncImage.size.width / 2
+        let problemsFrame = bar.problems.convert(bar.problems.bounds, to: bar)
+        let problemsLeft = problemsFrame.minX + StatusBarProblemsButton.inset
+        let graphLeft = bar.gitGraph.convert(bar.gitGraph.bounds, to: bar).minX
+        XCTAssertEqual(problemsLeft - syncRight, 8, accuracy: 1.5, "sync icon to error icon")
+        XCTAssertEqual(graphLeft - (problemsFrame.maxX - StatusBarProblemsButton.inset), 8, accuracy: 1.5,
+                       "warning count to Git Graph")
+        XCTAssertEqual(problemsFrame.height, StatusBarProblemsButton.height, "room above and below the icons")
+        XCTAssertLessThan(problemsFrame.height, Theme.statusHeight)
+        XCTAssertEqual(problemsFrame.midY, syncFrame.midY, accuracy: 1, "centered with the sync icon")
+    }
+
+    func testProblemsCardShowsOnlyWhileHovered() {
+        let button = StatusBarProblemsButton()
+        let color = { button.layer?.backgroundColor.flatMap(NSColor.init(cgColor:))?.alphaComponent ?? 0 }
+        XCTAssertEqual(color(), 0)
+        button.mouseEntered(with: NSEvent())
+        XCTAssertGreaterThan(color(), 0)
+        button.mouseExited(with: NSEvent())
+        XCTAssertEqual(color(), 0)
     }
 
     func testWorkspaceIndexShowsFileProgressAndIgnoresStaleWorkspace() {

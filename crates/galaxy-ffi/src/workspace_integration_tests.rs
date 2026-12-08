@@ -411,6 +411,53 @@ fn workspace_rust_diagnostics_include_unopened_sources() {
 }
 
 #[test]
+fn saving_rust_files_updates_problems_of_unopened_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let fixed = dir.path().join("src/fixed.rs");
+    let deleted = dir.path().join("src/deleted.rs");
+    let broken = dir.path().join("src/broken.rs");
+    for path in [&fixed, &deleted, &broken] {
+        std::fs::write(path, "fn run() { let x = ; }\n").unwrap();
+    }
+    let core = Core::new();
+    publish_workspace_rust_diagnostics(
+        &core.analysis,
+        dir.path(),
+        &[
+            "src/fixed.rs".into(),
+            "src/deleted.rs".into(),
+            "src/broken.rs".into(),
+        ],
+        &core.rust,
+        &None,
+    );
+    let has_problem = |path: &Path| {
+        let uri = file_uri(path);
+        let analysis = core.analysis.lock().unwrap();
+        analysis.problems().iter().any(|problem| problem.uri == uri)
+    };
+    assert!(has_problem(&fixed) && has_problem(&deleted) && has_problem(&broken));
+
+    std::fs::write(&fixed, "fn run() { let x = 1; }\n").unwrap();
+    std::fs::remove_file(&deleted).unwrap();
+    core.apply_workspace_changes(
+        dir.path().to_string_lossy().into_owned(),
+        vec!["src/fixed.rs".into(), "src/deleted.rs".into()],
+        false,
+    );
+
+    until("problems of a fixed file", || !has_problem(&fixed));
+    until("problems of a deleted file", || !has_problem(&deleted));
+    assert!(has_problem(&broken), "an untouched file keeps its problem");
+}
+
+#[test]
 fn workspace_typescript_refresh_keeps_rust_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
     let rust_path = dir.path().join("src/lib.rs");
