@@ -96,6 +96,16 @@ struct CargoPackage {
 #[derive(Debug, Clone, Default)]
 struct CfgContext {
     features: HashSet<String>,
+    test: bool,
+}
+
+impl CfgContext {
+    fn with_test(&self) -> Self {
+        Self {
+            features: self.features.clone(),
+            test: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -850,7 +860,10 @@ impl RustEngine {
                         path.to_path_buf(),
                         source_root.clone(),
                         target.name.clone(),
-                        CfgContext { features },
+                        CfgContext {
+                            features,
+                            test: false,
+                        },
                         module_graph.identities.get(path).cloned(),
                         module_graph.uses.get(path).cloned(),
                     ));
@@ -876,13 +889,15 @@ impl RustEngine {
                     target.name.clone(),
                     CfgContext {
                         features: package.selected_features.clone(),
+                        test: false,
                     },
                     module_graph.identities.get(path).cloned(),
                     module_graph.uses.get(path).cloned(),
                 ));
             }
         }
-        candidates.sort_by(|left, right| left.0.cmp(&right.0));
+        let cargo_home = cargo_home().map(|home| home.canonicalize().unwrap_or(home));
+        candidates.sort_by(|left, right| candidate_order(&left.0, &right.0, cargo_home.as_deref()));
         candidates.dedup_by(|left, right| left.0 == right.0);
         candidates.truncate(MAX_FILES);
         let reusable = &file_cache;
@@ -1721,11 +1736,24 @@ impl RustEngine {
     /// Unlike open-document diagnostics, this does not duplicate declarations,
     /// imports, and source text in the mutable document cache.
     pub fn diagnostics_indexed(&self, path: &Path, text: &str) -> Vec<Problem> {
+        // The index stores canonical paths. A file listed through a symlink or
+        // with different letter case (`.Aplikasi/rust` for `.Aplikasi/Rust`)
+        // would otherwise miss its own declarations.
+        let path = self.canonical(path);
+        let path = path.as_path();
         let Some(tree) = parse_tree(text) else {
             return Vec::new();
         };
         let mut errors = Vec::new();
         collect_errors(tree.root_node(), text, &mut errors);
+        // A file outside every indexed target (a template stub, or a test
+        // file behind a disabled feature) has no module context. Names and
+        // modules cannot be checked there, so only syntax errors are reliable.
+        if !self.files.is_empty() && !self.knows_source(path) {
+            errors.sort_by_key(|problem| (problem.start_line, problem.start_column));
+            errors.truncate(MAX_PROBLEMS);
+            return errors;
+        }
         errors.extend(module_problems(path, text, &self.cfg_for(path)));
         let local_bindings = all_local_binding_names(tree.root_node(), text);
         // The static index skips `#[cfg(test)]` modules, so imports declared
@@ -3145,6 +3173,33 @@ impl RustEngine {
         })
     }
 
+    /// Whether a glob import (`use super::*`) reaches an item called `name`.
+    /// `resolve_nonlocal` gives up when the glob finds several, such as a free
+    /// `render` next to `View::render`; for diagnostics, finding any is enough.
+    fn glob_reaches(&self, path: &Path, bindings: &[UseBinding], name: &str) -> bool {
+        bindings
+            .iter()
+            .filter(|binding| binding.glob)
+            .any(|binding| {
+                !self
+                    .resolve_name_in_module(
+                        path,
+                        path,
+                        &binding.target,
+                        name,
+                        &mut HashSet::new(),
+                        0,
+                    )
+                    .is_empty()
+            })
+    }
+
+    /// Whether the static index covers `path`. Open buffers do not count:
+    /// opening a file must not change which diagnostics it gets.
+    fn knows_source(&self, path: &Path) -> bool {
+        self.uses.contains_key(path) || self.uses.contains_key(&self.canonical(path))
+    }
+
     fn cfg_for(&self, path: &Path) -> CfgContext {
         let path = self.canonical(path);
         self.packages
@@ -3152,6 +3207,7 @@ impl RustEngine {
             .find(|package| path.starts_with(&package.root))
             .map(|package| CfgContext {
                 features: package.selected_features.clone(),
+                test: false,
             })
             .unwrap_or_default()
     }
@@ -4241,6 +4297,16 @@ fn cached_package(dependency: &CargoDependency, locked: &[LockedPackage]) -> Opt
     Some(cached)
 }
 
+/// Order for the `MAX_FILES` cut. Downloaded dependency sources go last so
+/// they cannot crowd out the opened project, whose path may sort after
+/// `~/.cargo`.
+fn candidate_order(left: &Path, right: &Path, cargo_home: Option<&Path>) -> std::cmp::Ordering {
+    let downloaded = |path: &Path| cargo_home.is_some_and(|home| path.starts_with(home));
+    downloaded(left)
+        .cmp(&downloaded(right))
+        .then_with(|| left.cmp(right))
+}
+
 fn cargo_home() -> Option<PathBuf> {
     std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -4307,12 +4373,14 @@ fn cargo_target_roots(root: &Path) -> Vec<PathBuf> {
     let mut targets = vec![root.join("src/lib.rs"), root.join("src/main.rs")];
     for directory in ["src/bin", "examples", "tests", "benches"] {
         if let Ok(entries) = std::fs::read_dir(root.join(directory)) {
-            targets.extend(
-                entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|extension| extension == "rs")),
-            );
+            for path in entries.flatten().map(|entry| entry.path()) {
+                // Cargo also discovers `<directory>/<name>/main.rs` as a target.
+                if path.is_dir() {
+                    targets.push(path.join("main.rs"));
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    targets.push(path);
+                }
+            }
         }
     }
     if let Ok(contents) = std::fs::read_to_string(root.join("Cargo.toml")) {
@@ -4510,7 +4578,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// declaration collection or use-binding extraction produces different
 /// output, or when a cached type changes shape. Rebuilding Galaxy without such
 /// a change keeps the cache.
-const RUST_INDEX_CACHE_SCHEMA: u32 = 3;
+const RUST_INDEX_CACHE_SCHEMA: u32 = 4;
 
 #[derive(serde::Serialize)]
 struct StoredRustIndexRef<'a> {
@@ -4696,6 +4764,7 @@ fn static_module_graph(packages: &[CargoPackage], cache: &mut FileCache) -> Stat
                     &package.root,
                     &CfgContext {
                         features: package.selected_features.clone(),
+                        test: false,
                     },
                     &mut graph,
                     &mut visited,
@@ -4786,8 +4855,12 @@ fn discover_static_module(
                 let Some(name) = suffix.last() else {
                     continue;
                 };
-                if let Some(child_path) = static_module_file(&path, path_override.as_deref(), name)
-                {
+                if let Some(child_path) = static_module_file(
+                    &path,
+                    &suffix[..suffix.len() - 1],
+                    path_override.as_deref(),
+                    name,
+                ) {
                     discover_static_module(
                         &child_path,
                         [module.as_slice(), &suffix].concat(),
@@ -4835,7 +4908,10 @@ fn scan_static_items(
 ) {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        if cfg_disabled(child, text, cfg) {
+        let disabled = cfg_disabled(child, text, cfg);
+        // A `#[cfg(test)] mod tests;` file still belongs to the crate, so its
+        // helpers must resolve. Other disabled items stay out of the graph.
+        if disabled && (child.kind() != "mod_item" || cfg_disabled(child, text, &cfg.with_test())) {
             continue;
         }
         if child.kind() == "use_declaration" {
@@ -4857,7 +4933,9 @@ fn scan_static_items(
                 .utf8_text(text.as_bytes())
                 .is_ok_and(|source| source.trim_end().ends_with('}'))
             {
-                scan_static_items(text, child, &child_module, cfg, out);
+                if !disabled {
+                    scan_static_items(text, child, &child_module, cfg, out);
+                }
             } else {
                 out.push(StaticItem::Module {
                     module: child_module,
@@ -4880,9 +4958,26 @@ fn scan_static_items(
     }
 }
 
-fn static_module_file(path: &Path, path_override: Option<&str>, name: &str) -> Option<PathBuf> {
+/// `inline` holds the enclosing inline `mod name { .. }` blocks. A `#[path]`
+/// outside them is relative to the directory of the file itself, not to the
+/// `<stem>/` directory that child modules of a non-`mod.rs` file live in.
+fn static_module_file(
+    path: &Path,
+    inline: &[String],
+    path_override: Option<&str>,
+    name: &str,
+) -> Option<PathBuf> {
     if let Some(override_path) = path_override {
-        let path = module_directory(path).join(override_path);
+        let base = if inline.is_empty() {
+            path.parent().unwrap_or(path).to_path_buf()
+        } else {
+            inline
+                .iter()
+                .fold(module_directory(path), |directory, name| {
+                    directory.join(name)
+                })
+        };
+        let path = base.join(override_path);
         return path.is_file().then_some(path);
     }
     let directory = module_directory(path);
@@ -5150,10 +5245,19 @@ fn collect_configs_macro_function(
             let macro_name = call
                 .child_by_field_name("macro")
                 .and_then(|mac| mac.utf8_text(text.as_bytes()).ok());
-            if macro_name.is_some_and(|name| name == "configs" || name.ends_with("::configs")) {
+            let generated = macro_name.and_then(|name| match name.rsplit("::").next()? {
+                "configs" => Some((
+                    "register",
+                    "pub fn register(builder: ApplicationBuilder) -> ApplicationBuilder",
+                )),
+                // `nakara::queue::jobs![..]` declares the registry's `all()`.
+                "jobs" => Some(("all", "pub fn all() -> Vec<Arc<dyn JobHandler>>")),
+                _ => None,
+            });
+            if let Some((function, signature)) = generated {
                 let point = call.start_position();
                 out.push(Declaration {
-                    name: "register".to_owned(),
+                    name: function.to_owned(),
                     crate_name: crate_name.to_owned(),
                     module: module.to_vec(),
                     visibility: Visibility::Public,
@@ -5162,8 +5266,7 @@ fn collect_configs_macro_function(
                     line: point.row as u32,
                     column: utf16_column(text, call.start_byte()),
                     scope_depth: 0,
-                    signature: "pub fn register(builder: ApplicationBuilder) -> ApplicationBuilder"
-                        .to_owned(),
+                    signature: signature.to_owned(),
                 });
             }
         }
@@ -5646,7 +5749,8 @@ fn cfg_matches(expression: &str, cfg: &CfgContext) -> bool {
     }
     match expression {
         "unix" | "macos" => true,
-        "test" | "false" => false,
+        "test" => cfg.test,
+        "false" => false,
         _ => expression.split_once('=').is_some_and(|(key, value)| {
             match (key.trim(), value.trim().trim_matches('"')) {
                 ("target_os", "macos") => true,
@@ -5834,7 +5938,7 @@ fn module_problems(path: &Path, text: &str, cfg: &CfgContext) -> Vec<Problem> {
             && let Ok(name_text) = name.utf8_text(text.as_bytes())
         {
             let found = module_path_override(node, text)
-                .map(|override_path| module_directory(path).join(override_path))
+                .map(|override_path| path.parent().unwrap_or(path).join(override_path))
                 .filter(|candidate| candidate.is_file())
                 .map(|candidate| vec![candidate])
                 .unwrap_or_else(|| {
@@ -5931,6 +6035,25 @@ fn collect_unresolved(
     if out.len() >= MAX_PROBLEMS || node.has_error() {
         return;
     }
+    // Code behind a feature that is off is not compiled, so a helper that
+    // is disabled the same way is not missing. `cfg(test)` stays enabled
+    // because test modules are part of the crate.
+    if matches!(
+        node.kind(),
+        "function_item"
+            | "impl_item"
+            | "mod_item"
+            | "trait_item"
+            | "struct_item"
+            | "enum_item"
+            | "const_item"
+            | "static_item"
+            | "expression_statement"
+            | "let_declaration"
+    ) && cfg_disabled(node, text, &engine.cfg_for(path).with_test())
+    {
+        return;
+    }
     if node.kind() == "identifier"
         && identifier_is_reference(node)
         && is_call_target(node)
@@ -5951,6 +6074,8 @@ fn collect_unresolved(
         && !is_match_binding(node, text)
         && !local_bindings.contains(name)
         && engine.resolve_nonlocal(path, name).is_empty()
+        && !engine.glob_reaches(path, file_uses, name)
+        && !engine.glob_reaches(path, &engine.use_bindings(path), name)
     {
         let point = node.start_position();
         out.push(Problem {
@@ -10935,6 +11060,7 @@ impl Migrator {\n\
     fn cfg_evaluator_uses_mac_arm_and_package_default_features() {
         let cfg = CfgContext {
             features: ["editor".to_owned()].into_iter().collect(),
+            test: false,
         };
         assert!(cfg_matches(
             "all(unix, target_os = \"macos\", target_arch = \"aarch64\", feature = \"editor\")",
@@ -11401,6 +11527,187 @@ impl Migrator {\n\
                 .iter()
                 .any(|problem| problem.message == "module `missing_tests` not found")
         );
+    }
+
+    #[test]
+    fn indexed_diagnostics_resolve_helpers_in_cfg_test_path_module() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests/unit")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "mod a;\n").unwrap();
+        std::fs::write(
+            dir.join("src/a.rs"),
+            "#[cfg(test)]\n#[path = \"../tests/unit/a.rs\"]\nmod tests;\n",
+        )
+        .unwrap();
+        let unit = dir.join("tests/unit/a.rs");
+        let text = "fn helper() {}\nfn run() { helper(); }\n";
+        std::fs::write(&unit, text).unwrap();
+
+        let snapshot = RustEngine::from_built(RustEngine::build(&dir));
+        assert!(snapshot.diagnostics_indexed(&unit, text).is_empty());
+    }
+
+    #[test]
+    fn cfg_test_module_file_is_not_a_normal_build_module() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#[cfg(test)]\nmod tests;\n#[cfg(not(test))]\nmod release;\n",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+        let snapshot = RustEngine::from_built(RustEngine::build(&dir));
+        let messages: Vec<_> = snapshot
+            .diagnostics_indexed(&dir.join("src/lib.rs"), &text)
+            .into_iter()
+            .map(|problem| problem.message)
+            .collect();
+        assert_eq!(messages, ["module `release` not found"]);
+    }
+
+    #[test]
+    fn project_files_survive_the_file_cap_ahead_of_downloaded_dependencies() {
+        let home = Path::new("/Users/me/.cargo");
+        let mut files = vec![
+            PathBuf::from("/Users/me/.cargo/registry/src/idx/actix-1.0.0/src/lib.rs"),
+            PathBuf::from("/Users/me/Downloads/app/crates/session/src/commands.rs"),
+            PathBuf::from("/Users/me/.cargo/git/checkouts/dep/src/lib.rs"),
+            PathBuf::from("/Users/me/Downloads/app/crates/core/src/lib.rs"),
+        ];
+        files.sort_by(|left, right| candidate_order(left, right, Some(home)));
+        files.truncate(2);
+        assert_eq!(
+            files,
+            [
+                PathBuf::from("/Users/me/Downloads/app/crates/core/src/lib.rs"),
+                PathBuf::from("/Users/me/Downloads/app/crates/session/src/commands.rs"),
+            ]
+        );
+    }
+
+    fn cargo_project(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[features]\ns3 = []\n",
+        )
+        .unwrap();
+        for (path, text) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        (root, dir)
+    }
+
+    #[test]
+    fn files_outside_every_target_only_get_syntax_errors() {
+        let (_root, dir) = cargo_project(&[("src/lib.rs", "pub fn real() {}\n")]);
+        let stub = dir.join("stubs/kernel.rs");
+        std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
+        let engine = RustEngine::from_built(RustEngine::build(&dir));
+        let text = "mod absent;\nfn run() { missing(); }\n";
+        assert!(engine.diagnostics_indexed(&stub, text).is_empty());
+        assert!(!engine.diagnostics_indexed(&stub, "fn run( {").is_empty());
+    }
+
+    #[test]
+    fn glob_import_resolves_a_name_shared_by_a_function_and_a_method() {
+        let (_root, dir) = cargo_project(&[
+            (
+                "src/lib.rs",
+                "pub struct View;\nimpl View { pub fn render() {} }\npub fn render() {}\nmod tests;\n",
+            ),
+            ("src/tests.rs", "use super::*;\nfn run() { render(); }\n"),
+        ]);
+        let engine = RustEngine::from_built(RustEngine::build(&dir));
+        let text = std::fs::read_to_string(dir.join("src/tests.rs")).unwrap();
+        let problems = engine.diagnostics_indexed(&dir.join("src/tests.rs"), &text);
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn calls_inside_a_disabled_feature_item_are_not_checked() {
+        let text = "struct Disk;\n#[cfg(feature = \"s3\")]\nfn helper() {}\n#[cfg(feature = \"s3\")]\nimpl Disk {\n    fn run() { helper(); }\n}\nfn live() { absent(); }\n";
+        let (_root, dir) = cargo_project(&[("src/lib.rs", text)]);
+        let engine = RustEngine::from_built(RustEngine::build(&dir));
+        let messages: Vec<_> = engine
+            .diagnostics_indexed(&dir.join("src/lib.rs"), text)
+            .into_iter()
+            .map(|problem| problem.message)
+            .collect();
+        assert_eq!(messages, ["cannot resolve `absent`"]);
+    }
+
+    #[test]
+    fn jobs_macro_declares_the_registry_function() {
+        let text = "nakara::queue::jobs![\n    send::Send,\n];\npub fn go() { all(); }\n";
+        let (_root, dir) =
+            cargo_project(&[("src/lib.rs", "mod jobs;\n"), ("src/jobs/mod.rs", text)]);
+        let engine = RustEngine::from_built(RustEngine::build(&dir));
+        let problems = engine.diagnostics_indexed(&dir.join("src/jobs/mod.rs"), text);
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn cargo_discovers_directory_test_targets_and_resolves_their_path_modules() {
+        let (_root, dir) = cargo_project(&[
+            ("src/lib.rs", ""),
+            (
+                "tests/feature/main.rs",
+                "mod support;\nfn t() { helper(); }\n",
+            ),
+            ("tests/support/mod.rs", "pub fn helper() {}\n"),
+            (
+                "tests/config.rs",
+                "#[path = \"unit/config.rs\"]\nmod config;\n",
+            ),
+            ("tests/unit/config.rs", ""),
+        ]);
+        assert!(cargo_target_roots(&dir).contains(&dir.join("tests/feature/main.rs")));
+        let engine = RustEngine::from_built(RustEngine::build(&dir));
+        let config = std::fs::read_to_string(dir.join("tests/config.rs")).unwrap();
+        let problems = engine.diagnostics_indexed(&dir.join("tests/config.rs"), &config);
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn indexed_diagnostics_accept_a_path_that_differs_from_the_canonical_one() {
+        // A second public `configure` makes the name ambiguous, so it only
+        // resolves through the file's own declaration.
+        let (_root, dir) = cargo_project(&[
+            (
+                "src/lib.rs",
+                "mod other;\npub fn configure() {}\npub fn create() { configure(); }\n",
+            ),
+            ("src/other.rs", "pub fn configure() {}\n"),
+        ]);
+        let link = dir.parent().unwrap().join("opened-through-a-link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        // The editor opens the project by the path the user chose, while the
+        // index stores canonical paths.
+        let opened = link.join("src/lib.rs");
+        let text = std::fs::read_to_string(&opened).unwrap();
+        let engine = RustEngine::from_built(RustEngine::build(&link));
+        let problems = engine.diagnostics_indexed(&opened, &text);
+        std::fs::remove_file(&link).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[test]

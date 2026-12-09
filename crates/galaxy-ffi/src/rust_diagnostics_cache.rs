@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use galaxy_core::lang::Problem;
 
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 4;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct CachedProblem {
