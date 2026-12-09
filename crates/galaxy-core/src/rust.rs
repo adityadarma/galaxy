@@ -1736,11 +1736,17 @@ impl RustEngine {
     /// Unlike open-document diagnostics, this does not duplicate declarations,
     /// imports, and source text in the mutable document cache.
     pub fn diagnostics_indexed(&self, path: &Path, text: &str) -> Vec<Problem> {
-        // The index stores canonical paths. A file listed through a symlink or
-        // with different letter case (`.Aplikasi/rust` for `.Aplikasi/Rust`)
-        // would otherwise miss its own declarations.
-        let path = self.canonical(path);
-        let path = path.as_path();
+        // The index is keyed by the paths it was built from, normally canonical.
+        // A file reached through a symlink or with different letter case
+        // (`.Aplikasi/rust` for `.Aplikasi/Rust`) would miss its own
+        // declarations, so fall back to the canonical path when the given one
+        // is not indexed.
+        let canonical = self.canonical(path);
+        let path = if self.uses.contains_key(path) {
+            path
+        } else {
+            canonical.as_path()
+        };
         let Some(tree) = parse_tree(text) else {
             return Vec::new();
         };
