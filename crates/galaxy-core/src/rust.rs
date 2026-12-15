@@ -1523,6 +1523,13 @@ impl RustEngine {
                     .collect();
             }
         }
+        if let Some(declaration) = self.std_method_declaration(path, text, &name, byte) {
+            return vec![Target {
+                path: declaration.path,
+                line: declaration.line,
+                column: declaration.column,
+            }];
+        }
         if let Some(declaration) = self.attribute_definition(path, text, byte) {
             return vec![Target {
                 path: declaration.path,
@@ -1710,6 +1717,8 @@ impl RustEngine {
         } else if let Some(declaration) = std_member_access(text, byte, &name)
             .and_then(|(ty, _)| self.resolve_std_member(&ty, &name).into_iter().next())
         {
+            Some(declaration)
+        } else if let Some(declaration) = self.std_method_declaration(path, text, &name, byte) {
             Some(declaration)
         } else if let Some(declaration) = std_derive_declaration(text, byte, &name) {
             Some(declaration)
@@ -2328,6 +2337,376 @@ impl RustEngine {
         member_declarations(&path, &source, ty, name)
     }
 
+    /// The standard-library family of a method receiver, plus its written
+    /// element type when known (`T` for `&[T]`, `Vec<T>`, `Option<T>` and the
+    /// iterators made from them). Judged from a written type, a literal, or
+    /// the std method that produced the value.
+    fn std_receiver_ty(&self, path: &Path, text: &str, receiver: Node<'_>, depth: usize) -> StdTy {
+        if depth > 12 {
+            return StdTy::unknown();
+        }
+        match receiver.kind() {
+            "string_literal" | "raw_string_literal" => StdTy::of(StdReceiver::Str),
+            "array_expression" => StdTy::of(StdReceiver::Slice),
+            "reference_expression" | "parenthesized_expression" => receiver
+                .child_by_field_name("value")
+                .or_else(|| receiver.named_child(0))
+                .map_or_else(StdTy::unknown, |inner| {
+                    self.std_receiver_ty(path, text, inner, depth + 1)
+                }),
+            "macro_invocation" => match receiver
+                .child_by_field_name("macro")
+                .and_then(|name| name.utf8_text(text.as_bytes()).ok())
+            {
+                Some("vec") => StdTy::of(StdReceiver::Vec),
+                Some("format") => StdTy::of(StdReceiver::String),
+                _ => StdTy::unknown(),
+            },
+            "try_expression" => receiver
+                .named_child(0)
+                .map(|inner| self.std_receiver_ty(path, text, inner, depth + 1))
+                .filter(|inner| matches!(inner.kind, StdReceiver::Option | StdReceiver::Result))
+                .and_then(|inner| inner.item)
+                .map_or_else(StdTy::unknown, |item| std_ty_from_type(&item)),
+            "if_expression" => self.std_if_ty(path, text, receiver, depth),
+            "identifier" => self.std_identifier_ty(path, text, receiver, depth),
+            "field_expression" => self.std_field_ty(path, text, receiver),
+            "call_expression" => self.std_call_ty(path, text, receiver, depth),
+            _ => StdTy::unknown(),
+        }
+    }
+
+    /// The type of an `if`/`else` expression, from the tail expression of the
+    /// first branch whose type is known.
+    fn std_if_ty(&self, path: &Path, text: &str, node: Node<'_>, depth: usize) -> StdTy {
+        let branch = |branch: Option<Node<'_>>| {
+            let branch = branch?;
+            let tail = if branch.kind() == "block" {
+                (0..branch.named_child_count())
+                    .rev()
+                    .filter_map(|index| branch.named_child(index))
+                    .find(|child| !child.kind().ends_with("comment"))?
+            } else {
+                branch
+            };
+            Some(self.std_receiver_ty(path, text, tail, depth + 1))
+        };
+        let alternative = node
+            .child_by_field_name("alternative")
+            .and_then(|clause| clause.named_child(0));
+        [node.child_by_field_name("consequence"), alternative]
+            .into_iter()
+            .filter_map(branch)
+            .find(StdTy::is_known)
+            .unwrap_or_else(StdTy::unknown)
+    }
+
+    /// The written type of a `const`/`static` item named `name`.
+    fn constant_type(&self, name: &str) -> Option<String> {
+        let found: Vec<_> = self
+            .declarations_named(name)
+            .into_iter()
+            .filter(|item| item.kind == ItemKind::Constant)
+            .collect();
+        let [declaration] = found.as_slice() else {
+            return None;
+        };
+        let (_, rest) = declaration.signature.split_once(&format!("{name}:"))?;
+        let ty = rest.split(" = ").next()?.trim().trim_end_matches(';');
+        (!ty.is_empty()).then(|| ty.to_owned())
+    }
+
+    fn std_identifier_ty(
+        &self,
+        path: &Path,
+        text: &str,
+        receiver: Node<'_>,
+        depth: usize,
+    ) -> StdTy {
+        let Ok(name) = receiver.utf8_text(text.as_bytes()) else {
+            return StdTy::unknown();
+        };
+        let byte = receiver.start_byte();
+        let root = tree_root(receiver);
+        let mut ancestors = Vec::new();
+        let mut node = root.descendant_for_byte_range(byte, byte);
+        while let Some(current) = node {
+            ancestors.push(current);
+            node = current.parent();
+        }
+        // A closure parameter hides any same-named binding outside it.
+        if let Some(closure) = binding_closure(&ancestors, text, name) {
+            return self
+                .closure_param_item(path, text, closure, name, depth)
+                .map_or_else(StdTy::unknown, |ty| std_ty_from_type(&ty));
+        }
+        if let Some(ty) = for_binding_type(root, text, name, byte).filter(|ty| ty != "_") {
+            return std_ty_from_type(&ty);
+        }
+        if let Some(declaration) = local_let_declaration(root, text, name, byte) {
+            let annotated = declaration
+                .child_by_field_name("type")
+                .and_then(|ty| ty.utf8_text(text.as_bytes()).ok())
+                .map(std_ty_from_type);
+            let value = declaration
+                .child_by_field_name("value")
+                .map(|value| self.std_receiver_ty(path, text, value, depth + 1));
+            return match (annotated, value) {
+                // `let found: Vec<_> = it.collect()` takes its element type
+                // from the iterator that was collected.
+                (Some(mut ty), Some(value)) => {
+                    if ty.kind == StdReceiver::Vec && ty.item.is_none() {
+                        ty.item = value.item;
+                    }
+                    ty
+                }
+                (Some(ty), None) => ty,
+                (None, Some(value)) => value,
+                (None, None) => StdTy::unknown(),
+            };
+        }
+        declared_local_type(&ancestors, text, name, byte)
+            .or_else(|| self.constant_type(name))
+            .map_or_else(StdTy::unknown, |ty| std_ty_from_type(&ty))
+    }
+
+    /// The written type of `owner.field`, read from the field's declaration.
+    fn std_field_ty(&self, path: &Path, text: &str, receiver: Node<'_>) -> StdTy {
+        let (Some(value), Some(field)) = (
+            receiver.child_by_field_name("value"),
+            receiver
+                .child_by_field_name("field")
+                .and_then(|field| field.utf8_text(text.as_bytes()).ok()),
+        ) else {
+            return StdTy::unknown();
+        };
+        let owner = if value.utf8_text(text.as_bytes()).ok() == Some("self") {
+            impl_for_member(receiver, text)
+        } else {
+            self.expression_type(path, text, value, &mut HashMap::new(), 0)
+        };
+        let Some(owner) = owner else {
+            return StdTy::unknown();
+        };
+        let fields: Vec<_> = self
+            .member_matches(&owner, field)
+            .into_iter()
+            .filter(|item| item.kind == ItemKind::Variable)
+            .collect();
+        let [declaration] = fields.as_slice() else {
+            return StdTy::unknown();
+        };
+        declaration
+            .signature
+            .split_once(':')
+            .map_or_else(StdTy::unknown, |(_, ty)| {
+                std_ty_from_type(ty.trim().trim_end_matches(','))
+            })
+    }
+
+    fn std_call_ty(&self, path: &Path, text: &str, call: Node<'_>, depth: usize) -> StdTy {
+        let Some(function) = call.child_by_field_name("function") else {
+            return StdTy::unknown();
+        };
+        let written = |node: Node<'_>| node.utf8_text(text.as_bytes()).ok().map(str::to_owned);
+        let project_result = |this: &Self| {
+            this.call_result_type(path, text, call, &mut HashMap::new())
+                .map_or_else(StdTy::unknown, |ty| std_ty_from_type(&ty))
+        };
+        match function.kind() {
+            "field_expression" => {
+                let receiver = function
+                    .child_by_field_name("value")
+                    .map_or_else(StdTy::unknown, |value| {
+                        self.std_receiver_ty(path, text, value, depth + 1)
+                    });
+                if receiver.kind == StdReceiver::Unknown {
+                    // A method of a project type answers with its written
+                    // return type.
+                    return project_result(self);
+                }
+                function
+                    .child_by_field_name("field")
+                    .and_then(written)
+                    .map_or_else(StdTy::unknown, |method| {
+                        std_method_result(&method, &receiver)
+                    })
+            }
+            "identifier" => match written(function).as_deref() {
+                Some("Some") => StdTy::of(StdReceiver::Option),
+                Some("Ok" | "Err") => StdTy::of(StdReceiver::Result),
+                _ => project_result(self),
+            },
+            "scoped_identifier" => {
+                let owner = function
+                    .child_by_field_name("path")
+                    .and_then(written)
+                    .and_then(|owner| owner.rsplit("::").next().map(str::to_owned));
+                let function = function.child_by_field_name("name").and_then(written);
+                match (owner.as_deref(), function.as_deref()) {
+                    (Some("String"), _) => StdTy::of(StdReceiver::String),
+                    (Some("Vec"), _) => StdTy::of(StdReceiver::Vec),
+                    (Some("PathBuf"), _) => StdTy::of(StdReceiver::PathBuf),
+                    (Some("Path"), _) => StdTy::of(StdReceiver::Path),
+                    (Some("HashSet"), _) => StdTy::of(StdReceiver::HashSet),
+                    (Some("HashMap"), _) => StdTy::of(StdReceiver::HashMap),
+                    (Some("fs"), Some("read_to_string")) => {
+                        StdTy::with_item(StdReceiver::Result, Some("String".to_owned()))
+                    }
+                    (Some("fs"), _) => StdTy::of(StdReceiver::Result),
+                    _ => project_result(self),
+                }
+            }
+            _ => StdTy::unknown(),
+        }
+    }
+
+    /// The written type of a closure's single parameter, from the element type
+    /// of the iterator or `Option` the closure is passed to.
+    fn closure_param_item(
+        &self,
+        path: &Path,
+        text: &str,
+        closure: Node<'_>,
+        name: &str,
+        depth: usize,
+    ) -> Option<String> {
+        let parameters = closure.child_by_field_name("parameters")?;
+        let mut cursor = parameters.walk();
+        let mut named = parameters.named_children(&mut cursor);
+        let only = named.next().filter(|_| named.next().is_none())?;
+        match only.kind() {
+            "identifier" if only.utf8_text(text.as_bytes()).ok()? == name => {}
+            "parameter" => {
+                let pattern = only
+                    .child_by_field_name("pattern")?
+                    .utf8_text(text.as_bytes())
+                    .ok()?;
+                if pattern.strip_prefix("mut ").unwrap_or(pattern).trim() != name {
+                    return None;
+                }
+                if let Some(ty) = only.child_by_field_name("type") {
+                    return ty.utf8_text(text.as_bytes()).ok().map(str::to_owned);
+                }
+            }
+            _ => return None,
+        }
+        let arguments = closure.parent().filter(|node| node.kind() == "arguments")?;
+        if arguments.named_child(0)? != closure {
+            return None;
+        }
+        let call = arguments
+            .parent()
+            .filter(|node| node.kind() == "call_expression")?;
+        let function = call.child_by_field_name("function")?;
+        if function.kind() != "field_expression" {
+            return None;
+        }
+        let method = function
+            .child_by_field_name("field")?
+            .utf8_text(text.as_bytes())
+            .ok()?;
+        let receiver = self.std_receiver_ty(
+            path,
+            text,
+            function.child_by_field_name("value")?,
+            depth + 1,
+        );
+        let accepts = match receiver.kind {
+            StdReceiver::Iterator | StdReceiver::Option | StdReceiver::Result => matches!(
+                method,
+                "map"
+                    | "filter"
+                    | "any"
+                    | "all"
+                    | "find"
+                    | "position"
+                    | "for_each"
+                    | "filter_map"
+                    | "flat_map"
+                    | "take_while"
+                    | "skip_while"
+                    | "inspect"
+                    | "max_by_key"
+                    | "min_by_key"
+                    | "is_some_and"
+                    | "is_ok_and"
+                    | "is_none_or"
+                    | "and_then"
+            ),
+            StdReceiver::Vec | StdReceiver::Slice => {
+                matches!(method, "retain" | "sort_by_key" | "dedup_by_key")
+            }
+            _ => false,
+        };
+        if !accepts {
+            return None;
+        }
+        receiver.item
+    }
+
+    /// The type of a closure parameter when it comes from an iterator or
+    /// `Option` of a project type, so `|package| package.version` resolves.
+    fn closure_binding_type(
+        &self,
+        path: &Path,
+        text: &str,
+        root: Node<'_>,
+        receiver: &str,
+        byte: usize,
+    ) -> Option<String> {
+        let mut ancestors = Vec::new();
+        let mut node = root.descendant_for_byte_range(byte, byte);
+        while let Some(current) = node {
+            ancestors.push(current);
+            node = current.parent();
+        }
+        let closure = binding_closure(&ancestors, text, receiver)?;
+        let item = self.closure_param_item(path, text, closure, receiver, 0)?;
+        named_type(&item).filter(|ty| ty != "_")
+    }
+
+    /// The project type of a `let` binding whose value goes through std
+    /// iterator and `Option` methods, as in
+    /// `let package = candidates.iter().find(..).copied()?;`.
+    fn std_chain_binding_type(
+        &self,
+        path: &Path,
+        text: &str,
+        root: Node<'_>,
+        receiver: &str,
+        byte: usize,
+    ) -> Option<String> {
+        let node = root.descendant_for_byte_range(byte, byte + receiver.len())?;
+        if node.kind() != "identifier" || node.utf8_text(text.as_bytes()).ok()? != receiver {
+            return None;
+        }
+        let ty = self.std_identifier_ty(path, text, node, 0);
+        if ty.kind == StdReceiver::Unknown {
+            ty.item.filter(|name| name != "_")
+        } else {
+            None
+        }
+    }
+
+    /// The declaration in the Rust sources that `receiver.name` refers to
+    /// when the receiver is a standard-library value, such as a slice,
+    /// `Option`, or iterator. `None` when the receiver is not known to be one.
+    fn std_method_declaration(
+        &self,
+        path: &Path,
+        text: &str,
+        name: &str,
+        at: usize,
+    ) -> Option<Declaration> {
+        let tree = parse_tree(text)?;
+        let receiver = member_access_at(tree.root_node(), at)?.child_by_field_name("value")?;
+        match self.std_receiver_ty(path, text, receiver, 0).kind {
+            StdReceiver::Unknown => None,
+            kind => std_method_source(kind, name),
+        }
+    }
+
     /// Resolve `value.member` after the lightweight local type inference used
     /// by member completion. Do not fall back to a name-only match: a method
     /// name is frequently shared by unrelated types.
@@ -2586,7 +2965,16 @@ impl RustEngine {
                     return Some(ty);
                 }
             }
-            if let Some(ty) = for_binding_type(root, text, receiver, before.len()) {
+            if let Some(ty) =
+                for_binding_type(root, text, receiver, before.len()).filter(|ty| ty != "_")
+            {
+                return Some(ty);
+            }
+            if let Some(ty) = self.closure_binding_type(path, text, root, receiver, before.len()) {
+                return Some(ty);
+            }
+            if let Some(ty) = self.std_chain_binding_type(path, text, root, receiver, before.len())
+            {
                 return Some(ty);
             }
         }
@@ -6872,6 +7260,403 @@ fn std_member_source(ty: &str, name: &str) -> Option<PathBuf> {
         .map(|_| path)
 }
 
+/// The standard-library family a method receiver belongs to, which decides
+/// the `rust-src` files its methods are searched in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdReceiver {
+    Unknown,
+    Str,
+    String,
+    Slice,
+    Vec,
+    Option,
+    Result,
+    Iterator,
+    Path,
+    PathBuf,
+    HashSet,
+    HashMap,
+}
+
+fn tree_root(node: Node<'_>) -> Node<'_> {
+    let mut root = node;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    root
+}
+
+/// A standard-library family with the written type of its elements, when
+/// that is known (`T` for `&[T]`, `Vec<T>`, `Option<T>` and their iterators).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StdTy {
+    kind: StdReceiver,
+    item: Option<String>,
+}
+
+impl StdTy {
+    fn unknown() -> Self {
+        Self::of(StdReceiver::Unknown)
+    }
+
+    fn of(kind: StdReceiver) -> Self {
+        Self { kind, item: None }
+    }
+
+    fn with_item(kind: StdReceiver, item: Option<String>) -> Self {
+        Self { kind, item }
+    }
+
+    fn is_known(&self) -> bool {
+        self.kind != StdReceiver::Unknown || self.item.is_some()
+    }
+}
+
+/// The innermost closure around the cursor that declares `name` as a parameter.
+fn binding_closure<'tree>(
+    ancestors: &[Node<'tree>],
+    text: &str,
+    name: &str,
+) -> Option<Node<'tree>> {
+    ancestors.iter().copied().find(|node| {
+        node.kind() == "closure_expression"
+            && node
+                .child_by_field_name("parameters")
+                .and_then(|parameters| parameters.utf8_text(text.as_bytes()).ok())
+                .is_some_and(|written| {
+                    written
+                        .split(|character: char| !is_ident(character))
+                        .any(|word| word == name)
+                })
+    })
+}
+
+/// The closest `let receiver ... = ...` before `before` whose block still
+/// contains `before`. A `let` still open at `before` is the one being read.
+fn local_let_declaration<'tree>(
+    root: Node<'tree>,
+    text: &str,
+    receiver: &str,
+    before: usize,
+) -> Option<Node<'tree>> {
+    let mut found: Option<Node<'tree>> = None;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.start_byte() >= before {
+            continue;
+        }
+        if node.kind() == "let_declaration"
+            && node.end_byte() <= before
+            && let Some(pattern) = node.child_by_field_name("pattern")
+            && pattern
+                .utf8_text(text.as_bytes())
+                .ok()
+                .map(|written| written.strip_prefix("mut ").unwrap_or(written).trim())
+                == Some(receiver)
+            && node
+                .parent()
+                .is_some_and(|block| block.start_byte() <= before && before <= block.end_byte())
+            && found.is_none_or(|previous| previous.start_byte() < node.start_byte())
+        {
+            found = Some(node);
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    found
+}
+
+fn std_ty_from_type(ty: &str) -> StdTy {
+    let mut ty = ty.trim();
+    loop {
+        let next = ty.trim_start_matches('&').trim_start();
+        let next = if next.starts_with('\'') {
+            next.split_once(char::is_whitespace)
+                .map_or("", |(_, rest)| rest)
+        } else {
+            next
+        };
+        let next = next.strip_prefix("mut ").unwrap_or(next).trim_start();
+        if next == ty {
+            break;
+        }
+        ty = next;
+    }
+    let item = || element_type(ty).filter(|item| item != "_");
+    if ty.starts_with('[') {
+        return StdTy::with_item(StdReceiver::Slice, item());
+    }
+    let ty = ty
+        .strip_prefix("impl ")
+        .or_else(|| ty.strip_prefix("dyn "))
+        .unwrap_or(ty);
+    let head = ty.split('<').next().unwrap_or(ty).trim();
+    match head.rsplit("::").next().unwrap_or(head) {
+        "str" => StdTy::of(StdReceiver::Str),
+        "String" => StdTy::of(StdReceiver::String),
+        "Vec" => StdTy::with_item(StdReceiver::Vec, item()),
+        "Option" => StdTy::with_item(StdReceiver::Option, item()),
+        "Result" => StdTy::with_item(StdReceiver::Result, item()),
+        "Iterator" | "DoubleEndedIterator" | "ExactSizeIterator" => {
+            StdTy::of(StdReceiver::Iterator)
+        }
+        "Path" => StdTy::of(StdReceiver::Path),
+        "PathBuf" => StdTy::of(StdReceiver::PathBuf),
+        "HashSet" => StdTy::with_item(StdReceiver::HashSet, item()),
+        "HashMap" => StdTy::of(StdReceiver::HashMap),
+        "Box" | "Rc" | "Arc" => {
+            generic_argument(ty).map_or_else(StdTy::unknown, |inner| std_ty_from_type(&inner))
+        }
+        // A project type: not a std family, but its name lets `?`, `unwrap`
+        // and `copied` hand the type on to a later field or method lookup.
+        _ => StdTy::with_item(
+            StdReceiver::Unknown,
+            named_type(ty).filter(|name| name != "_"),
+        ),
+    }
+}
+
+/// The `Deref::Target` of the std types that `Option::as_deref` is used on.
+fn deref_target(item: &str) -> Option<String> {
+    let item = item.trim();
+    match item {
+        "String" => Some("str".to_owned()),
+        _ => {
+            let (head, _) = item.split_once('<')?;
+            match head.trim() {
+                "Vec" => generic_argument(item).map(|inner| format!("[{inner}]")),
+                "Box" | "Rc" | "Arc" => generic_argument(item),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// What `receiver.method(..)` evaluates to, for the std methods whose result
+/// does not depend on a closure's return value or on a generic argument.
+/// Methods that keep the element type (`filter`, `rev`, `first`, ...) pass it
+/// on; `collect` has no family of its own, so it only carries the element
+/// type to a `let` annotation such as `Vec<_>`.
+fn std_method_result(method: &str, receiver: &StdTy) -> StdTy {
+    use StdReceiver as Kind;
+    let item = receiver.item.clone();
+    let same = |kind| StdTy::with_item(kind, item.clone());
+    let plain = StdTy::of;
+    match (receiver.kind, method) {
+        (kind, "clone") if kind != Kind::Unknown => same(kind),
+        (
+            Kind::Path | Kind::PathBuf,
+            "join" | "to_path_buf" | "with_extension" | "with_file_name",
+        ) => plain(Kind::PathBuf),
+        (Kind::Path | Kind::PathBuf, "parent" | "file_name" | "extension" | "to_str") => {
+            plain(Kind::Option)
+        }
+        (Kind::HashSet, "iter" | "into_iter" | "drain") => same(Kind::Iterator),
+        (Kind::HashMap, "iter" | "iter_mut" | "into_iter" | "keys" | "values" | "drain") => {
+            plain(Kind::Iterator)
+        }
+        (
+            Kind::Option | Kind::Result,
+            "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else"
+            | "unwrap_unchecked",
+        ) => item
+            .as_deref()
+            .map_or_else(StdTy::unknown, std_ty_from_type),
+        (Kind::Iterator, "collect") => StdTy::with_item(Kind::Unknown, item.clone()),
+        (
+            Kind::Iterator,
+            "filter" | "rev" | "skip" | "take" | "chain" | "peekable" | "cloned" | "copied"
+            | "take_while" | "skip_while" | "inspect" | "by_ref" | "step_by" | "fuse" | "cycle",
+        ) => same(Kind::Iterator),
+        (
+            Kind::Iterator,
+            "map" | "enumerate" | "zip" | "filter_map" | "flat_map" | "flatten" | "scan"
+            | "map_while",
+        ) => plain(Kind::Iterator),
+        (
+            Kind::Iterator,
+            "next" | "next_back" | "find" | "last" | "nth" | "max" | "min" | "max_by" | "min_by"
+            | "max_by_key" | "min_by_key" | "reduce" | "peek",
+        ) => same(Kind::Option),
+        (Kind::Iterator, "find_map" | "position" | "rposition") => plain(Kind::Option),
+        (Kind::Slice | Kind::Vec, "iter" | "iter_mut" | "into_iter" | "drain") => {
+            same(Kind::Iterator)
+        }
+        (Kind::Slice | Kind::Vec, "chunks" | "windows" | "split") => plain(Kind::Iterator),
+        (
+            Kind::Slice | Kind::Vec,
+            "first" | "last" | "get" | "get_mut" | "first_mut" | "last_mut" | "pop",
+        ) => same(Kind::Option),
+        (Kind::Slice | Kind::Vec, "split_first" | "split_last") => plain(Kind::Option),
+        (Kind::Slice | Kind::Vec, "to_vec" | "to_owned") => same(Kind::Vec),
+        (
+            Kind::Str | Kind::String,
+            "chars" | "bytes" | "lines" | "split" | "rsplit" | "splitn" | "split_whitespace"
+            | "char_indices" | "matches",
+        ) => plain(Kind::Iterator),
+        (
+            Kind::Str | Kind::String,
+            "to_string" | "to_owned" | "replace" | "replacen" | "to_lowercase" | "to_uppercase"
+            | "repeat",
+        ) => plain(Kind::String),
+        (
+            Kind::Str | Kind::String,
+            "trim" | "trim_start" | "trim_end" | "trim_matches" | "trim_start_matches"
+            | "trim_end_matches" | "as_str",
+        ) => plain(Kind::Str),
+        (
+            Kind::Str | Kind::String,
+            "find" | "rfind" | "strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once"
+            | "get",
+        ) => plain(Kind::Option),
+        (Kind::Str | Kind::String, "parse") => plain(Kind::Result),
+        (Kind::Option | Kind::Result, "iter" | "iter_mut" | "into_iter") => same(Kind::Iterator),
+        (
+            Kind::Option,
+            "as_ref" | "as_mut" | "cloned" | "copied" | "or" | "or_else" | "filter" | "take"
+            | "replace" | "xor" | "inspect",
+        ) => same(Kind::Option),
+        (Kind::Option, "as_deref" | "as_deref_mut") => {
+            StdTy::with_item(Kind::Option, item.as_deref().and_then(deref_target))
+        }
+        (Kind::Option, "map" | "and_then" | "and" | "zip" | "flatten") => plain(Kind::Option),
+        (Kind::Option, "ok_or" | "ok_or_else") => same(Kind::Result),
+        (Kind::Result, "ok") => same(Kind::Option),
+        (Kind::Result, "err") => plain(Kind::Option),
+        (
+            Kind::Result,
+            "or" | "or_else" | "as_ref" | "as_mut" | "cloned" | "copied" | "inspect"
+            | "inspect_err" | "map_err",
+        ) => same(Kind::Result),
+        (Kind::Result, "map" | "and_then" | "and" | "as_deref") => plain(Kind::Result),
+        _ => StdTy::unknown(),
+    }
+}
+
+/// `(file in rust-src, impl type or trait name, is a trait)` for each place
+/// the methods of a family are written, in lookup order.
+fn std_owners(kind: StdReceiver) -> Vec<(&'static str, &'static str, bool)> {
+    const STR: [(&str, &str, bool); 2] = [
+        ("core/src/str/mod.rs", "str", false),
+        ("alloc/src/str.rs", "str", false),
+    ];
+    const SLICE: [(&str, &str, bool); 2] = [
+        ("core/src/slice/mod.rs", "[", false),
+        ("alloc/src/slice.rs", "[", false),
+    ];
+    let mut owners = Vec::new();
+    match kind {
+        StdReceiver::Unknown => {}
+        StdReceiver::Str => owners.extend(STR),
+        StdReceiver::String => {
+            owners.push(("alloc/src/string.rs", "String", false));
+            owners.extend(STR);
+        }
+        StdReceiver::Slice => owners.extend(SLICE),
+        StdReceiver::Vec => {
+            owners.push(("alloc/src/vec/mod.rs", "Vec", false));
+            owners.extend(SLICE);
+        }
+        StdReceiver::Option => owners.push(("core/src/option.rs", "Option", false)),
+        StdReceiver::Result => owners.push(("core/src/result.rs", "Result", false)),
+        StdReceiver::Path => owners.push(("std/src/path.rs", "Path", false)),
+        StdReceiver::PathBuf => owners.extend([
+            ("std/src/path.rs", "PathBuf", false),
+            ("std/src/path.rs", "Path", false),
+        ]),
+        StdReceiver::HashSet => {
+            owners.push(("std/src/collections/hash/set.rs", "HashSet", false));
+        }
+        StdReceiver::HashMap => {
+            owners.push(("std/src/collections/hash/map.rs", "HashMap", false));
+        }
+        StdReceiver::Iterator => owners.extend([
+            ("core/src/iter/traits/iterator.rs", "Iterator", true),
+            (
+                "core/src/iter/traits/double_ended.rs",
+                "DoubleEndedIterator",
+                true,
+            ),
+            (
+                "core/src/iter/traits/exact_size.rs",
+                "ExactSizeIterator",
+                true,
+            ),
+        ]),
+    }
+    owners
+}
+
+/// Whether `function` is written directly in an inherent or trait `impl` of
+/// `owner`, or in the trait `owner`. `Some(true)` means a trait impl, which
+/// ranks below an inherent method of the same name.
+fn std_owner_match(function: Node<'_>, text: &str, owner: &str, is_trait: bool) -> Option<bool> {
+    let mut current = function.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "trait_item" if is_trait => {
+                let name = parent.child_by_field_name("name")?;
+                return (name.utf8_text(text.as_bytes()).ok()? == owner).then_some(false);
+            }
+            "impl_item" if !is_trait => {
+                let written = parent
+                    .child_by_field_name("type")?
+                    .utf8_text(text.as_bytes())
+                    .ok()?;
+                let written = written.trim();
+                let matches = if owner == "[" {
+                    written.starts_with('[')
+                } else {
+                    written
+                        .strip_prefix(owner)
+                        .is_some_and(|rest| !rest.starts_with(is_ident))
+                };
+                return matches.then(|| parent.child_by_field_name("trait").is_some());
+            }
+            "trait_item" | "impl_item" => return None,
+            _ => {}
+        }
+        current = parent.parent();
+    }
+    None
+}
+
+fn std_method_source(kind: StdReceiver, name: &str) -> Option<Declaration> {
+    for (relative, owner, is_trait) in std_owners(kind) {
+        let Some(path) = rust_source_file(relative) else {
+            continue;
+        };
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(tree) = parse_tree(&source) else {
+            continue;
+        };
+        let mut best: Option<((bool, usize), Declaration)> = None;
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if matches!(node.kind(), "function_item" | "function_signature_item")
+                && let Some(via_trait) = std_owner_match(node, &source, owner, is_trait)
+            {
+                let mut found = Vec::new();
+                push_member_declaration(&path, &source, node, name, ItemKind::Function, &mut found);
+                let rank = (via_trait, node.start_byte());
+                if let Some(declaration) = found.pop()
+                    && best.as_ref().is_none_or(|(current, _)| rank < *current)
+                {
+                    best = Some((rank, declaration));
+                }
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+        if let Some((_, declaration)) = best {
+            return Some(declaration);
+        }
+    }
+    None
+}
+
 fn std_prelude_trait_method(name: &str) -> Option<Declaration> {
     let (trait_name, relative) = match name {
         "into" => ("Into", "core/src/convert/mod.rs"),
@@ -7167,8 +7952,12 @@ fn struct_field_declarations(path: &Path, text: &str, ty: &str, name: &str) -> V
         return Vec::new();
     };
     let Some(offset) = body
-        .find(name)
-        .filter(|offset| body[*offset + name.len()..].trim_start().starts_with(':'))
+        .match_indices(name)
+        .map(|(offset, _)| offset)
+        .find(|offset| {
+            !body[..*offset].ends_with(is_ident)
+                && body[*offset + name.len()..].trim_start().starts_with(':')
+        })
     else {
         return Vec::new();
     };
@@ -12110,5 +12899,159 @@ impl Migrator {\n\
         assert_eq!((field.len(), field[0].line), (1, 1));
         let method = engine.definition(path, source, 11, at(11));
         assert_eq!((method.len(), method[0].line), (1, 4));
+    }
+
+    #[test]
+    fn definition_resolves_std_methods_on_slices_iterators_and_options() {
+        if rust_source_file("core/src/option.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/locked.rs");
+        let source = "pub struct LockedPackage {\n    pub name: String,\n    pub source: Option<String>,\n}\n\
+pub struct CargoDependency {\n    pub package: String,\n    pub git: bool,\n}\n\
+fn cached_package(dependency: &CargoDependency, locked: &[LockedPackage]) -> Option<LockedPackage> {\n\
+    let candidates: Vec<_> = locked\n\
+        .iter()\n\
+        .filter(|package| {\n\
+            package.name.replace('-', \"_\") == dependency.package\n\
+                && package\n\
+                    .source\n\
+                    .as_deref()\n\
+                    .is_some_and(|source| source.starts_with(\"git+\"))\n\
+        })\n\
+        .collect();\n\
+    candidates.first().copied()\n\
+}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        let cases = [
+            ("iter", "core/src/slice/mod.rs"),
+            ("filter", "core/src/iter/traits/iterator.rs"),
+            ("replace", "alloc/src/str.rs"),
+            ("as_deref", "core/src/option.rs"),
+            ("is_some_and", "core/src/option.rs"),
+            ("starts_with", "core/src/str/mod.rs"),
+            ("collect", "core/src/iter/traits/iterator.rs"),
+            ("first", "core/src/slice/mod.rs"),
+            ("copied", "core/src/option.rs"),
+        ];
+        for (name, file) in cases {
+            let offset = source.rfind(&format!(".{name}(")).unwrap() + 1;
+            let before = &source[..offset];
+            let line = before.bytes().filter(|byte| *byte == b'\n').count() as u32;
+            let column = before.rsplit('\n').next().unwrap_or("").len() as u32 + 1;
+            let targets = engine.definition(path, source, line, column);
+            assert_eq!(targets.len(), 1, "{name}: {targets:?}");
+            assert!(targets[0].path.ends_with(file), "{name}: {targets:?}");
+        }
+    }
+
+    #[test]
+    fn definition_types_closure_parameter_from_collected_vec_placeholder() {
+        if rust_source_file("core/src/option.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/cached.rs");
+        let source = "pub struct LockedPackage {\n    pub name: String,\n    pub version: String,\n}\n\
+pub struct CargoDependency {\n    pub version: Option<String>,\n}\n\
+fn cached_package(dependency: &CargoDependency, locked: &[LockedPackage]) -> Option<LockedPackage> {\n\
+    let candidates: Vec<_> = locked.iter().filter(|package| package.name.is_empty()).collect();\n\
+    candidates\n\
+        .iter()\n\
+        .find(|package| {\n\
+            dependency\n\
+                .version\n\
+                .as_deref()\n\
+                .is_some_and(|requirement| package.version == requirement)\n\
+        })\n\
+        .or(candidates.first())\n\
+        .copied()\n\
+}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        let at = |needle: &str| {
+            let offset = source.rfind(needle).unwrap() + needle.len() - 1;
+            let before = &source[..offset];
+            (
+                before.bytes().filter(|byte| *byte == b'\n').count() as u32,
+                before.rsplit('\n').next().unwrap_or("").len() as u32,
+            )
+        };
+        let (line, column) = at("package.version");
+        let version = engine.definition(path, source, line, column);
+        assert_eq!(version.len(), 1, "{version:?}");
+        assert_eq!(version[0].line, 2);
+        let (line, column) = at("package.name");
+        let name = engine.definition(path, source, line, column);
+        assert_eq!(name.len(), 1, "{name:?}");
+        assert_eq!(name[0].line, 1);
+    }
+
+    #[test]
+    fn definition_resolves_path_and_fs_methods_through_if_else_and_try() {
+        if rust_source_file("std/src/path.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/root.rs");
+        let source = "use std::path::PathBuf;\n\
+struct Package { git: bool, name: String }\n\
+fn checkout(name: &str) -> Option<PathBuf> { None }\n\
+fn registry(name: &str) -> Option<PathBuf> { None }\n\
+fn load(package: &Package) -> Option<String> {\n\
+    let root = if package.git {\n\
+        checkout(&package.name)?\n\
+    } else {\n\
+        registry(&package.name)?\n\
+    };\n\
+    let contents = std::fs::read_to_string(root.join(\"Cargo.toml\")).ok()?;\n\
+    Some(contents)\n\
+}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        for (needle, file) in [
+            (".join(", "std/src/path.rs"),
+            (".ok()", "core/src/result.rs"),
+        ] {
+            let offset = source.rfind(needle).unwrap() + 1;
+            let before = &source[..offset];
+            let row = before.bytes().filter(|byte| *byte == b'\n').count() as u32;
+            let column = before.rsplit('\n').next().unwrap_or("").len() as u32 + 1;
+            let targets = engine.definition(path, source, row, column);
+            assert_eq!(targets.len(), 1, "{needle}: {targets:?}");
+            assert!(targets[0].path.ends_with(file), "{needle}: {targets:?}");
+        }
+    }
+
+    #[test]
+    fn definition_types_binding_made_by_an_iterator_and_option_chain() {
+        if rust_source_file("core/src/option.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/chain.rs");
+        let source = "pub struct LockedPackage {\n    pub name: String,\n    pub version: String,\n}\n\
+fn pick(candidates: Vec<LockedPackage>, other: &[LockedPackage]) -> Option<String> {\n\
+    let package = candidates.iter().find(|package| package.name.is_empty()).copied()?;\n\
+    let first = other.first()?;\n\
+    let named = other.iter().next().unwrap();\n\
+    let _ = package.name;\n\
+    let _ = first.version;\n\
+    let _ = named.version;\n\
+    None\n\
+}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        for (needle, line) in [
+            ("package.name;", 1),
+            ("first.version;", 2),
+            ("named.version;", 2),
+        ] {
+            let offset = source.rfind(needle).unwrap() + needle.find('.').unwrap() + 1;
+            let before = &source[..offset];
+            let row = before.bytes().filter(|byte| *byte == b'\n').count() as u32;
+            let column = before.rsplit('\n').next().unwrap_or("").len() as u32;
+            let targets = engine.definition(path, source, row, column);
+            assert_eq!(targets.len(), 1, "{needle}: {targets:?}");
+            assert_eq!(targets[0].line, line, "{needle}: {targets:?}");
+        }
     }
 }
