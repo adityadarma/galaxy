@@ -178,6 +178,9 @@ final class StatusBar: NSView {
         gitSync.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "Sync Changes")?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
         gitSync.imagePosition = .imageOnly
+        gitSync.font = Theme.statusFont
+        gitSync.imageHugsTitle = true
+        gitSync.alignment = .left
         gitSync.isBordered = false
         gitSync.contentTintColor = .secondaryLabelColor
         gitSync.toolTip = "Sync Changes (pull, then push)"
@@ -284,17 +287,21 @@ final class StatusBar: NSView {
         showCursor(of: doc)
     }
 
-    func showGit(branch: String?, changedCount: Int) {
+    /// `ahead` commits are waiting to be pushed and `behind` to be pulled, as
+    /// of the last fetch. Both show beside the sync icon once either is set.
+    func showGit(branch: String?, changedCount: Int, ahead: UInt32 = 0, behind: UInt32 = 0) {
         guard let branch else {
             git.title = ""
             git.stringValue = ""
             git.image = nil
             gitGraph.isHidden = true
             gitSync.isHidden = true
+            showGitSyncCounts(ahead: 0, behind: 0)
             return
         }
         gitGraph.isHidden = false
         gitSync.isHidden = false
+        showGitSyncCounts(ahead: ahead, behind: behind)
         git.image = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: "Git branch")?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
         git.imagePosition = .imageLeading
@@ -377,7 +384,25 @@ final class StatusBar: NSView {
     /// Disabled while a pull or push runs, so a second click cannot start another.
     func setGitBusy(_ busy: Bool) {
         gitSync.isEnabled = !busy
-        gitSync.toolTip = busy ? "Syncing…" : "Sync Changes (pull, then push)"
+        gitSync.toolTip = busy ? "Syncing…" : gitSyncToolTip
+    }
+
+    private var gitSyncToolTip = "Sync Changes (pull, then push)"
+
+    private func showGitSyncCounts(ahead: UInt32, behind: UInt32) {
+        guard ahead > 0 || behind > 0 else {
+            gitSync.title = ""
+            gitSync.imagePosition = .imageOnly
+            gitSyncToolTip = "Sync Changes (pull, then push)"
+            gitSync.setAccessibilityValue(nil)
+            if gitSync.isEnabled { gitSync.toolTip = gitSyncToolTip }
+            return
+        }
+        gitSync.title = "\(behind)↓ \(ahead)↑"
+        gitSync.imagePosition = .imageLeading
+        gitSyncToolTip = "Sync Changes: \(behind) to pull, \(ahead) to push"
+        gitSync.setAccessibilityValue("\(behind) to pull, \(ahead) to push")
+        if gitSync.isEnabled { gitSync.toolTip = gitSyncToolTip }
     }
     @objc private func languageClicked(_ sender: Any?) { onLanguageClick?() }
     @objc private func indentClicked(_ sender: Any?) { onIndentClick?() }

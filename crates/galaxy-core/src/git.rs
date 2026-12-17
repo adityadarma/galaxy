@@ -25,6 +25,10 @@ pub struct GitStatus {
     pub root: PathBuf,
     pub branch: Option<String>,
     pub files: Vec<GitFileStatus>,
+    /// Commits on the branch that its upstream does not have yet (to push).
+    pub ahead: u32,
+    /// Commits on the upstream that the branch does not have yet (to pull).
+    pub behind: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1613,11 +1617,40 @@ pub fn read_status(root: &Path) -> io::Result<Option<GitStatus>> {
         .workdir()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| root.to_path_buf());
+    let (ahead, behind) = if branch.is_some() {
+        ahead_behind(&root)
+    } else {
+        (0, 0)
+    };
     Ok(Some(GitStatus {
         root,
         branch,
         files,
+        ahead,
+        behind,
     }))
+}
+
+/// `(ahead, behind)` of `HEAD` against its upstream, from the last fetch. No
+/// network access. A branch without an upstream has nothing to compare, so
+/// both counts are 0.
+fn ahead_behind(root: &Path) -> (u32, u32) {
+    let Ok(output) = git_output(
+        root,
+        &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+        LOCAL_TIMEOUT,
+    ) else {
+        return (0, 0);
+    };
+    if !output.status.success() {
+        return (0, 0);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut counts = text.split_whitespace().map(|n| n.parse::<u32>().ok());
+    match (counts.next().flatten(), counts.next().flatten()) {
+        (Some(behind), Some(ahead)) => (ahead, behind),
+        _ => (0, 0),
+    }
 }
 
 pub fn stage(root: &Path, path: &str) -> io::Result<()> {
@@ -1871,6 +1904,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["new.txt", "tracked.txt"]
         );
+    }
+
+    #[test]
+    fn status_counts_commits_ahead_and_behind_the_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        let work = dir.path().join("work");
+        let other = dir.path().join("other");
+        fs::create_dir_all(&work).unwrap();
+        run(dir.path(), ["init", "--bare", "-b", "main", "remote.git"]);
+        run(&work, ["init", "-b", "main"]);
+        let url = remote.to_string_lossy().into_owned();
+        run(&work, ["remote", "add", "origin", &url]);
+
+        fs::write(work.join("a.txt"), "1\n").unwrap();
+        commit_all(&work, "one");
+        let status = read_status(&work).unwrap().unwrap();
+        assert_eq!((status.ahead, status.behind), (0, 0), "no upstream yet");
+
+        run(&work, ["push", "-u", "origin", "main"]);
+        let status = read_status(&work).unwrap().unwrap();
+        assert_eq!((status.ahead, status.behind), (0, 0), "in sync");
+
+        for n in 2..=3 {
+            fs::write(work.join("a.txt"), format!("{n}\n")).unwrap();
+            commit_all(&work, "local");
+        }
+        let status = read_status(&work).unwrap().unwrap();
+        assert_eq!((status.ahead, status.behind), (2, 0));
+
+        run(dir.path(), ["clone", &url, "other"]);
+        fs::write(other.join("b.txt"), "b\n").unwrap();
+        commit_all(&other, "remote");
+        run(&other, ["push", "origin", "main"]);
+        let status = read_status(&work).unwrap().unwrap();
+        assert_eq!(
+            (status.ahead, status.behind),
+            (2, 0),
+            "behind is known only after a fetch"
+        );
+        run(&work, ["fetch", "origin"]);
+        let status = read_status(&work).unwrap().unwrap();
+        assert_eq!((status.ahead, status.behind), (2, 1));
     }
 
     #[test]

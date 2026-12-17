@@ -54,6 +54,28 @@ final class StatusBarTests: XCTestCase {
         XCTAssertTrue(bar.gitSync.isHidden)
     }
 
+    func testSyncButtonShowsCommitsToPullAndPush() {
+        let bar = StatusBar()
+        bar.showGit(branch: "main", changedCount: 0)
+        XCTAssertEqual(bar.gitSync.title, "")
+        XCTAssertEqual(bar.gitSync.imagePosition, .imageOnly)
+        bar.showGit(branch: "main", changedCount: 0, ahead: 8, behind: 0)
+        XCTAssertEqual(bar.gitSync.title, "0↓ 8↑")
+        XCTAssertEqual(bar.gitSync.imagePosition, .imageLeading)
+        XCTAssertEqual(bar.gitSync.toolTip, "Sync Changes: 0 to pull, 8 to push")
+        bar.showGit(branch: "main", changedCount: 0, ahead: 1, behind: 3)
+        XCTAssertEqual(bar.gitSync.title, "3↓ 1↑")
+        bar.setGitBusy(true)
+        XCTAssertEqual(bar.gitSync.toolTip, "Syncing…")
+        bar.setGitBusy(false)
+        XCTAssertEqual(bar.gitSync.toolTip, "Sync Changes: 3 to pull, 1 to push")
+        bar.showGit(branch: "main", changedCount: 0)
+        XCTAssertEqual(bar.gitSync.title, "")
+        bar.showGit(branch: "main", changedCount: 0, ahead: 2, behind: 2)
+        bar.showGit(branch: nil, changedCount: 0)
+        XCTAssertEqual(bar.gitSync.title, "")
+    }
+
     func testProblemsButtonShowsCountsAndOpensTheProblemsPanel() {
         let bar = StatusBar()
         XCTAssertEqual(bar.problems.errors, 0)

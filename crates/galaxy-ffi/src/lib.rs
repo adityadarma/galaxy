@@ -2505,10 +2505,17 @@ impl Core {
                 continue;
             };
             let text = document.lock().editor.doc.text();
-            let diagnostics = engine
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .diagnostics(Path::new(&path), &text)
+            let problems = {
+                let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+                // Names resolve against the index. Until it is installed every
+                // imported name looks missing, so leave the revision unchecked
+                // and diagnose again on the next poll.
+                if !engine.is_ready() {
+                    continue;
+                }
+                engine.diagnostics(Path::new(&path), &text)
+            };
+            let diagnostics = problems
                 .into_iter()
                 .map(|problem| galaxy_core::analysis::Diagnostic {
                     uri: uri.clone(),
@@ -5639,6 +5646,12 @@ pub struct GitStatusInfo {
     pub branch: Option<String>,
     pub changed_paths: Vec<String>,
     pub changes: Vec<GitChangeInfo>,
+    /// Commits not pushed to the upstream yet.
+    #[uniffi(default = 0)]
+    pub ahead: u32,
+    /// Commits on the upstream not pulled yet.
+    #[uniffi(default = 0)]
+    pub behind: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -6311,6 +6324,8 @@ impl Workspace {
     pub fn git_status(&self) -> Result<Option<GitStatusInfo>, CoreError> {
         Ok(self.inner.git_status()?.map(|status| GitStatusInfo {
             branch: status.branch,
+            ahead: status.ahead,
+            behind: status.behind,
             changed_paths: status.files.iter().map(|file| file.path.clone()).collect(),
             changes: status
                 .files

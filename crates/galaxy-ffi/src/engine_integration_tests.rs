@@ -298,7 +298,12 @@ fn rust_diagnostics_are_rechecked_only_after_a_document_edit() {
         .open_document(path.to_string_lossy().into_owned())
         .unwrap();
     assert!(core.register_document(document.clone(), "rust".into(), String::new()));
-    core.poll_analysis();
+    // Diagnostics wait for the background index of the engine.
+    let started = std::time::Instant::now();
+    while document.lock().diagnostics.is_empty() && started.elapsed().as_secs() < 20 {
+        core.poll_analysis();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     assert!(!document.lock().diagnostics.is_empty());
     let uri = file_uri(&path);
     let revision = document.revision();

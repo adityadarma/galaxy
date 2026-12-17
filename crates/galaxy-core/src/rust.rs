@@ -878,9 +878,7 @@ impl RustEngine {
             if walked.contains(path) {
                 continue;
             }
-            if let Some(package) = packages
-                .iter()
-                .find(|package| path.starts_with(&package.root))
+            if let Some(package) = innermost_package(&packages, path)
                 && let Some(target) = package.targets.first()
             {
                 candidates.push((
@@ -2402,12 +2400,19 @@ impl RustEngine {
     }
 
     /// The written type of a `const`/`static` item named `name`.
-    fn constant_type(&self, name: &str) -> Option<String> {
-        let found: Vec<_> = self
-            .declarations_named(name)
-            .into_iter()
-            .filter(|item| item.kind == ItemKind::Constant)
-            .collect();
+    fn constant_type(&self, path: &Path, name: &str) -> Option<String> {
+        let by_name = |declarations: Vec<Declaration>| -> Vec<Declaration> {
+            declarations
+                .into_iter()
+                .filter(|item| item.kind == ItemKind::Constant)
+                .collect()
+        };
+        // Several crates name a constant alike (`base64`'s `STANDARD` is both
+        // an alphabet and an engine), so the import in scope decides first.
+        let mut found = by_name(self.resolve_nonlocal(path, name));
+        if found.is_empty() {
+            found = by_name(self.declarations_named(name));
+        }
         let [declaration] = found.as_slice() else {
             return None;
         };
@@ -2443,7 +2448,21 @@ impl RustEngine {
         if let Some(ty) = for_binding_type(root, text, name, byte).filter(|ty| ty != "_") {
             return std_ty_from_type(&ty);
         }
-        if let Some(declaration) = local_let_declaration(root, text, name, byte) {
+        let plain = local_let_declaration(root, text, name, byte);
+        if let Some((declaration, index)) = local_tuple_let_declaration(root, text, name, byte)
+            .filter(|(tuple, _)| plain.is_none_or(|plain| tuple.start_byte() > plain.start_byte()))
+        {
+            return declaration
+                .child_by_field_name("value")
+                .map(|value| self.std_receiver_ty(path, text, value, depth + 1))
+                .and_then(|value| value.written)
+                .and_then(|tuple| {
+                    let inner = tuple.strip_prefix('(')?.strip_suffix(')')?;
+                    split_top_level(inner).into_iter().nth(index)
+                })
+                .map_or_else(StdTy::unknown, |element| std_ty_from_type(&element));
+        }
+        if let Some(declaration) = plain {
             let annotated = declaration
                 .child_by_field_name("type")
                 .and_then(|ty| ty.utf8_text(text.as_bytes()).ok())
@@ -2466,7 +2485,7 @@ impl RustEngine {
             };
         }
         declared_local_type(&ancestors, text, name, byte)
-            .or_else(|| self.constant_type(name))
+            .or_else(|| self.constant_type(path, name))
             .map_or_else(StdTy::unknown, |ty| std_ty_from_type(&ty))
     }
 
@@ -2493,6 +2512,7 @@ impl RustEngine {
             .into_iter()
             .filter(|item| item.kind == ItemKind::Variable)
             .collect();
+        let fields = self.narrow_to_resolved_owner(path, &owner, fields);
         let [declaration] = fields.as_slice() else {
             return StdTy::unknown();
         };
@@ -2523,7 +2543,9 @@ impl RustEngine {
                 if receiver.kind == StdReceiver::Unknown {
                     // A method of a project type answers with its written
                     // return type.
-                    return project_result(self);
+                    return self
+                        .project_method_ty(path, text, function, &receiver)
+                        .unwrap_or_else(|| project_result(self));
                 }
                 function
                     .child_by_field_name("field")
@@ -2544,6 +2566,9 @@ impl RustEngine {
                     .and_then(|owner| owner.rsplit("::").next().map(str::to_owned));
                 let function = function.child_by_field_name("name").and_then(written);
                 match (owner.as_deref(), function.as_deref()) {
+                    (Some("String"), Some("from_utf8")) => {
+                        StdTy::with_item(StdReceiver::Result, Some("String".to_owned()))
+                    }
                     (Some("String"), _) => StdTy::of(StdReceiver::String),
                     (Some("Vec"), _) => StdTy::of(StdReceiver::Vec),
                     (Some("PathBuf"), _) => StdTy::of(StdReceiver::PathBuf),
@@ -2558,6 +2583,52 @@ impl RustEngine {
                 }
             }
             _ => StdTy::unknown(),
+        }
+    }
+
+    /// The type a method of a project type returns, with the generic arguments
+    /// of the receiver's written type filled in (`Option<&T>` becomes
+    /// `Option<&HeaderValue>` for a `HeaderMap<HeaderValue>`).
+    fn project_method_ty(
+        &self,
+        path: &Path,
+        text: &str,
+        function: Node<'_>,
+        receiver: &StdTy,
+    ) -> Option<StdTy> {
+        let owner = receiver.item.as_deref()?;
+        let method = function
+            .child_by_field_name("field")?
+            .utf8_text(text.as_bytes())
+            .ok()?;
+        let declarations = self.narrow_to_resolved_owner(
+            path,
+            owner,
+            narrow_member_kind(self.member_matches(owner, method), true),
+        );
+        let [declaration] = declarations.as_slice() else {
+            return None;
+        };
+        let mut sources = HashMap::new();
+        let source = self.declaration_source(&mut sources, path, text, declaration)?;
+        let written = member_return_written(
+            source,
+            declaration.line,
+            declaration.column,
+            owner,
+            receiver.written.as_deref(),
+        )?;
+        Some(std_ty_from_type(&written))
+    }
+
+    /// The project type that a std-inferred expression evaluates to, such as
+    /// `HeaderValue` for `headers.get(name)?`.
+    fn project_owner_of(&self, path: &Path, text: &str, node: Node<'_>) -> Option<String> {
+        let ty = self.std_receiver_ty(path, text, node, 0);
+        if ty.kind == StdReceiver::Unknown {
+            ty.item
+        } else {
+            None
         }
     }
 
@@ -2728,8 +2799,22 @@ impl RustEngine {
             && value.kind() == "call_expression"
         {
             let mut sources = HashMap::new();
-            let ty = self.expression_type(path, text, value, &mut sources, 0)?;
+            let ty = self
+                .expression_type(path, text, value, &mut sources, 0)
+                .or_else(|| self.project_owner_of(path, text, value))?;
             let matches = narrow_member_kind(self.member_matches(&ty, name), is_call);
+            return (matches.len() == 1).then_some(matches);
+        }
+        if let Some(value) = member_access_at(tree.root_node(), at)
+            .and_then(|member| member.child_by_field_name("value"))
+            && matches!(
+                value.kind(),
+                "field_expression" | "try_expression" | "parenthesized_expression"
+            )
+        {
+            let ty = self.project_owner_of(path, text, value)?;
+            let matches = narrow_member_kind(self.member_matches(&ty, name), is_call);
+            let matches = self.narrow_to_resolved_owner(path, &ty, matches);
             return (matches.len() == 1).then_some(matches);
         }
         let ast_receiver = member_access_at(tree.root_node(), at).and_then(|member| {
@@ -2761,7 +2846,37 @@ impl RustEngine {
             self.receiver_type(path, text, before, receiver)?
         };
         let matches = narrow_member_kind(self.member_matches(&ty, name), is_call);
+        let matches = self.narrow_to_resolved_owner(path, &ty, matches);
         (matches.len() == 1).then_some(matches)
+    }
+
+    /// Several types can share a name (`http::request::Parts` and
+    /// `http::response::Parts`). When the receiver type resolves from `path`,
+    /// keep only members declared in the file of that type.
+    fn narrow_to_resolved_owner(
+        &self,
+        path: &Path,
+        ty: &str,
+        matches: Vec<Declaration>,
+    ) -> Vec<Declaration> {
+        if matches.len() < 2 {
+            return matches;
+        }
+        let owners: HashSet<PathBuf> = self
+            .resolve_nonlocal(path, ty)
+            .into_iter()
+            .map(|declaration| declaration.path)
+            .collect();
+        let narrowed: Vec<_> = matches
+            .iter()
+            .filter(|member| owners.contains(&member.path))
+            .cloned()
+            .collect();
+        if narrowed.is_empty() {
+            matches
+        } else {
+            narrowed
+        }
     }
 
     fn member_matches(&self, ty: &str, name: &str) -> Vec<Declaration> {
@@ -2818,6 +2933,42 @@ impl RustEngine {
         matches.dedup_by(|left, right| {
             left.path == right.path && left.line == right.line && left.column == right.column
         });
+        if matches.is_empty() {
+            return self.trait_member_matches(ty, name);
+        }
+        matches
+    }
+
+    /// Methods that `ty` only inherits from a trait it implements, such as the
+    /// provided `decode` of `base64::Engine` on `GeneralPurpose`. Looks for
+    /// `impl Trait for ty` next to the declaration of `ty`, then for `name`
+    /// in each such trait.
+    fn trait_member_matches(&self, ty: &str, name: &str) -> Vec<Declaration> {
+        let mut paths: Vec<_> = self
+            .declarations_named(ty)
+            .into_iter()
+            .map(|declaration| declaration.path)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        let mut traits = Vec::new();
+        for candidate in paths {
+            let source = self
+                .open
+                .get(&candidate)
+                .map(|(_, _, text)| text.clone())
+                .or_else(|| std::fs::read_to_string(&candidate).ok());
+            let Some(source) = source.filter(|source| source.contains(" for ")) else {
+                continue;
+            };
+            traits.extend(implemented_traits(&source, ty));
+        }
+        traits.sort();
+        traits.dedup();
+        let mut matches = Vec::new();
+        for name_of_trait in traits.into_iter().filter(|candidate| candidate != ty) {
+            matches.extend(self.member_matches(&name_of_trait, name));
+        }
         matches
     }
 
@@ -3477,10 +3628,15 @@ impl RustEngine {
             .find(|target| path.starts_with(&target.source_root))
             .map(|target| target.name.clone())
             .or_else(|| {
-                self.packages
-                    .iter()
-                    .find(|package| path.starts_with(&package.root))
-                    .map(|package| package.name.clone())
+                let package = innermost_package(&self.packages, &path)?;
+                // A package that the workspace does not list (a benchmark or
+                // fixture with its own `Cargo.toml`) is not part of the crate
+                // whose directory holds it: its modules would otherwise be
+                // merged into that crate's root.
+                Some(
+                    unlisted_nested_package(&package.root, &path)
+                        .unwrap_or_else(|| package.name.clone()),
+                )
             })
             .unwrap_or_default()
     }
@@ -3496,7 +3652,9 @@ impl RustEngine {
             .iter()
             .filter(|package| path.starts_with(&package.root))
             .max_by_key(|package| package.root.components().count())?;
-        if package.name != name {
+        // `[lib] name = "app"` renames the library the other targets import.
+        let library_name = package.lib_name.as_deref().unwrap_or(&package.name);
+        if library_name != name {
             return None;
         }
         let library = package
@@ -3508,10 +3666,7 @@ impl RustEngine {
 
     fn dependency_for(&self, path: &Path, name: &str) -> Option<CargoDependency> {
         let path = self.canonical(path);
-        let package = self
-            .packages
-            .iter()
-            .find(|package| path.starts_with(&package.root))?;
+        let package = innermost_package(&self.packages, &path)?;
         package
             .dependencies
             .iter()
@@ -3596,9 +3751,7 @@ impl RustEngine {
 
     fn cfg_for(&self, path: &Path) -> CfgContext {
         let path = self.canonical(path);
-        self.packages
-            .iter()
-            .find(|package| path.starts_with(&package.root))
+        innermost_package(&self.packages, &path)
             .map(|package| CfgContext {
                 features: package.selected_features.clone(),
                 test: false,
@@ -5516,6 +5669,34 @@ fn module_path(path: &Path, source_root: &Path) -> Vec<String> {
     parts
 }
 
+/// The name of the package that owns `path` when a `Cargo.toml` of its own sits
+/// between `path` and `root`, the directory of the enclosing known package.
+fn unlisted_nested_package(root: &Path, path: &Path) -> Option<String> {
+    let directory = path
+        .ancestors()
+        .skip(1)
+        .take_while(|directory| *directory != root)
+        .find(|directory| directory.join("Cargo.toml").is_file())?;
+    Some(cargo_package(directory).map_or_else(
+        || {
+            directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        },
+        |package| package.name,
+    ))
+}
+
+/// The package whose directory holds `path`. Packages nest (a workspace root
+/// package with `examples/app` inside it), so the deepest root wins.
+fn innermost_package<'a>(packages: &'a [CargoPackage], path: &Path) -> Option<&'a CargoPackage> {
+    packages
+        .iter()
+        .filter(|package| path.starts_with(&package.root))
+        .max_by_key(|package| package.root.components().count())
+}
+
 fn parse_tree(text: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     parser
@@ -5547,6 +5728,15 @@ fn parse_declarations(
         &mut out,
     );
     collect_macro_functions(
+        path,
+        text,
+        tree.root_node(),
+        crate_name,
+        &module,
+        cfg,
+        &mut out,
+    );
+    collect_macro_constants(
         path,
         text,
         tree.root_node(),
@@ -5794,10 +5984,9 @@ fn declared_function_in_macro(
     })
 }
 
-/// `("$name", "pub fn $name<H>(handler: H) -> MethodRouter")` for the
-/// `macro_rules! mac` in `text` that declares a function named by a
-/// macro variable.
-fn macro_function_template(text: &str, mac: &str) -> Option<(String, String)> {
+/// The text of `macro_rules! mac { .. }` from its opening brace up to, not
+/// including, the closing one.
+fn macro_rules_body<'a>(text: &'a str, mac: &str) -> Option<&'a str> {
     let header = format!("macro_rules! {mac}");
     let start = text
         .match_indices(&header)
@@ -5820,7 +6009,167 @@ fn macro_function_template(text: &str, mac: &str) -> Option<(String, String)> {
             _ => {}
         }
     }
-    let body = &rest[open..close?];
+    Some(&rest[open..close?])
+}
+
+/// Constants written by an item-level macro call, such as `http`'s
+/// `standard_headers! { (Authorization, AUTHORIZATION, b"authorization"); }`.
+/// Only a `macro_rules!` in the same file whose body declares `const $name`
+/// counts. The matcher says which element of each `( .. )` group `$name`
+/// binds, and the declaration points at that identifier in the call.
+fn collect_macro_constants(
+    path: &Path,
+    text: &str,
+    root: Node<'_>,
+    crate_name: &str,
+    module: &[String],
+    cfg: &CfgContext,
+    out: &mut Vec<Declaration>,
+) {
+    let mut templates: HashMap<&str, Option<(String, String, usize)>> = HashMap::new();
+    let mut cursor = root.walk();
+    for item in root.named_children(&mut cursor) {
+        let call = match item.kind() {
+            "expression_statement" => match item.named_child(0) {
+                Some(call) => call,
+                None => continue,
+            },
+            _ => item,
+        };
+        if call.kind() != "macro_invocation" || cfg_disabled(item, text, cfg) {
+            continue;
+        }
+        let Some(mac) = call
+            .child_by_field_name("macro")
+            .filter(|mac| mac.kind() == "identifier")
+            .and_then(|mac| mac.utf8_text(text.as_bytes()).ok())
+        else {
+            continue;
+        };
+        let Some((variable, template, index)) = templates
+            .entry(mac)
+            .or_insert_with(|| macro_constant_template(text, mac))
+        else {
+            continue;
+        };
+        let mut tokens_cursor = call.walk();
+        let Some(tokens) = call
+            .named_children(&mut tokens_cursor)
+            .find(|child| child.kind() == "token_tree")
+        else {
+            continue;
+        };
+        let mut group_cursor = tokens.walk();
+        for group in tokens.named_children(&mut group_cursor) {
+            if group.kind() != "token_tree"
+                || !group
+                    .utf8_text(text.as_bytes())
+                    .is_ok_and(|written| written.starts_with('('))
+            {
+                continue;
+            }
+            let mut elements: Vec<Vec<Node<'_>>> = vec![Vec::new()];
+            let mut element_cursor = group.walk();
+            for child in group.children(&mut element_cursor) {
+                if child.kind() == "," {
+                    elements.push(Vec::new());
+                } else if child.is_named()
+                    && !child.kind().ends_with("comment")
+                    && let Some(last) = elements.last_mut()
+                {
+                    last.push(child);
+                }
+            }
+            let Some(name) = elements
+                .get(*index)
+                .and_then(|element| element.first())
+                .filter(|name| name.kind() == "identifier")
+            else {
+                continue;
+            };
+            let Ok(name_text) = name.utf8_text(text.as_bytes()) else {
+                continue;
+            };
+            let signature = template.replace(variable.as_str(), name_text);
+            let prefix = signature.find("const ").map_or("", |end| &signature[..end]);
+            let point = name.start_position();
+            out.push(Declaration {
+                name: name_text.to_owned(),
+                crate_name: crate_name.to_owned(),
+                module: module.to_vec(),
+                visibility: item_visibility(prefix, module),
+                kind: ItemKind::Constant,
+                path: path.to_path_buf(),
+                line: point.row as u32,
+                column: utf16_column(text, name.start_byte()),
+                scope_depth: 0,
+                signature,
+            });
+        }
+    }
+}
+
+/// `("$upcase", "pub const $upcase: HeaderName", 1)` for the `macro_rules!
+/// mac` in `text` that declares a constant named by a macro variable: the
+/// variable, the declaration's written head, and the position of the
+/// variable among the comma-separated elements of its matcher group.
+fn macro_constant_template(text: &str, mac: &str) -> Option<(String, String, usize)> {
+    let body = macro_rules_body(text, mac)?;
+    let at = body.find("const $")?;
+    let variable = &body[at + 6..];
+    let length = 1 + variable[1..].find(|c: char| !is_ident(c))?;
+    if length == 1 || !variable[length..].trim_start().starts_with(':') {
+        return None;
+    }
+    let variable = &variable[..length];
+    let line_start = body[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let line = &body[line_start..];
+    let line_end = line.find(['\n', '=', '{']).unwrap_or(line.len());
+    let signature = line[..line_end].trim().to_owned();
+
+    let matcher = &body[..body.find("=>")?];
+    let bound = matcher.find(&format!("{variable}:"))?;
+    let mut depth = 0usize;
+    let mut open = None;
+    for (offset, character) in matcher[..bound].char_indices().rev() {
+        match character {
+            ')' => depth += 1,
+            '(' if depth == 0 => {
+                open = Some(offset);
+                break;
+            }
+            '(' => depth -= 1,
+            _ => {}
+        }
+    }
+    let open = open?;
+    let mut depth = 0usize;
+    let mut close = None;
+    for (offset, character) in matcher[open..].char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let group = &matcher[open + 1..close?];
+    let index = split_top_level(group)
+        .iter()
+        .position(|element| element.starts_with(variable))?;
+    Some((variable.to_owned(), signature, index))
+}
+
+/// `("$name", "pub fn $name<H>(handler: H) -> MethodRouter")` for the
+/// `macro_rules! mac` in `text` that declares a function named by a
+/// macro variable.
+fn macro_function_template(text: &str, mac: &str) -> Option<(String, String)> {
+    let body = macro_rules_body(text, mac)?;
     body.match_indices("fn $").find_map(|(at, _)| {
         let variable = &body[at + 3..];
         let length = 1 + variable[1..].find(|c: char| !is_ident(c))?;
@@ -7292,6 +7641,9 @@ fn tree_root(node: Node<'_>) -> Node<'_> {
 struct StdTy {
     kind: StdReceiver,
     item: Option<String>,
+    /// The full written type of a project type (`HeaderMap<HeaderValue>`) or
+    /// tuple (`(&str, &str)`), which `kind` and `item` cannot represent.
+    written: Option<String>,
 }
 
 impl StdTy {
@@ -7300,11 +7652,19 @@ impl StdTy {
     }
 
     fn of(kind: StdReceiver) -> Self {
-        Self { kind, item: None }
+        Self {
+            kind,
+            item: None,
+            written: None,
+        }
     }
 
     fn with_item(kind: StdReceiver, item: Option<String>) -> Self {
-        Self { kind, item }
+        Self {
+            kind,
+            item,
+            written: None,
+        }
     }
 
     fn is_known(&self) -> bool {
@@ -7382,6 +7742,12 @@ fn std_ty_from_type(ty: &str) -> StdTy {
         }
         ty = next;
     }
+    if ty.starts_with('(') {
+        return StdTy {
+            written: Some(ty.to_owned()),
+            ..StdTy::unknown()
+        };
+    }
     let item = || element_type(ty).filter(|item| item != "_");
     if ty.starts_with('[') {
         return StdTy::with_item(StdReceiver::Slice, item());
@@ -7409,11 +7775,215 @@ fn std_ty_from_type(ty: &str) -> StdTy {
         }
         // A project type: not a std family, but its name lets `?`, `unwrap`
         // and `copied` hand the type on to a later field or method lookup.
-        _ => StdTy::with_item(
-            StdReceiver::Unknown,
-            named_type(ty).filter(|name| name != "_"),
-        ),
+        _ => StdTy {
+            written: Some(ty.to_owned()),
+            ..StdTy::with_item(
+                StdReceiver::Unknown,
+                named_type(ty).filter(|name| name != "_"),
+            )
+        },
     }
+}
+
+/// Splits `A, B<C, D>, (E, F)` at the commas outside any brackets.
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    let mut previous = '\0';
+    for (offset, character) in text.char_indices() {
+        match character {
+            '<' | '(' | '[' => depth += 1,
+            '>' if previous != '-' => depth -= 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text[start..offset].trim().to_owned());
+                start = offset + 1;
+            }
+            _ => {}
+        }
+        previous = character;
+    }
+    let last = text[start..].trim();
+    if !last.is_empty() {
+        parts.push(last.to_owned());
+    }
+    parts
+}
+
+/// The written generic arguments of `Name<A, B>`.
+fn generic_arguments(ty: &str) -> Vec<String> {
+    match (ty.find('<'), ty.rfind('>')) {
+        (Some(open), Some(close)) if open < close => split_top_level(&ty[open + 1..close]),
+        _ => Vec::new(),
+    }
+}
+
+/// The names declared by a `<'a, T: Bound, const N: usize>` list.
+fn type_parameter_names(node: Option<Node<'_>>, text: &str) -> Vec<String> {
+    let Some(written) = node.and_then(|node| node.utf8_text(text.as_bytes()).ok()) else {
+        return Vec::new();
+    };
+    let Some(inner) = written
+        .trim()
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+    else {
+        return Vec::new();
+    };
+    split_top_level(inner)
+        .into_iter()
+        .filter(|parameter| !parameter.starts_with('\''))
+        .filter_map(|parameter| {
+            let parameter = parameter.strip_prefix("const ").unwrap_or(&parameter);
+            let name: String = parameter.chars().take_while(|c| is_ident(*c)).collect();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect()
+}
+
+fn replace_words(text: &str, replacements: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for character in text.chars().chain(std::iter::once(' ')) {
+        if is_ident(character) {
+            word.push(character);
+            continue;
+        }
+        match replacements.iter().find(|(from, _)| *from == word) {
+            Some((_, to)) => out.push_str(to),
+            None => out.push_str(&word),
+        }
+        word.clear();
+        out.push(character);
+    }
+    out.pop();
+    out
+}
+
+/// The written return type of the method declared at `line`/`column`, with
+/// `Self` and the generic parameters of its `impl` replaced by what the
+/// receiver's written type says. `None` when the result still depends on a
+/// parameter that is not known (the method's own, or an impl parameter the
+/// receiver does not spell out).
+fn member_return_written(
+    text: &str,
+    line: u32,
+    column: u32,
+    owner: &str,
+    owner_written: Option<&str>,
+) -> Option<String> {
+    let tree = parse_tree(text)?;
+    let byte = cursor_byte(text, line, column);
+    let mut function = tree.root_node().descendant_for_byte_range(byte, byte)?;
+    while !matches!(function.kind(), "function_item" | "function_signature_item") {
+        function = function.parent()?;
+    }
+    let mut cursor = function.walk();
+    let asynchronous = function.named_children(&mut cursor).any(|child| {
+        child.kind() == "function_modifiers"
+            && child
+                .utf8_text(text.as_bytes())
+                .is_ok_and(|m| m.contains("async"))
+    });
+    if asynchronous {
+        return None;
+    }
+    let written = function
+        .child_by_field_name("return_type")?
+        .utf8_text(text.as_bytes())
+        .ok()?
+        .trim()
+        .to_owned();
+    if written.contains("impl ")
+        || written.contains("dyn ")
+        || written.contains('\'')
+        || written.contains("Self::")
+    {
+        return None;
+    }
+    let mut substitutions = Vec::new();
+    if owner != "Self" {
+        substitutions.push(("Self".to_owned(), owner_written.unwrap_or(owner).to_owned()));
+    }
+    let mut unresolved =
+        type_parameter_names(function.child_by_field_name("type_parameters"), text);
+    let mut parent = function.parent();
+    while let Some(node) = parent {
+        if node.kind() == "impl_item" {
+            let impl_parameters =
+                type_parameter_names(node.child_by_field_name("type_parameters"), text);
+            let impl_arguments = node
+                .child_by_field_name("type")
+                .and_then(|ty| ty.utf8_text(text.as_bytes()).ok())
+                .map(generic_arguments)
+                .unwrap_or_default();
+            let actual = owner_written.map(generic_arguments).unwrap_or_default();
+            for (index, argument) in impl_arguments.iter().enumerate() {
+                if impl_parameters.contains(argument)
+                    && let Some(actual) = actual.get(index)
+                {
+                    substitutions.push((argument.clone(), actual.clone()));
+                }
+            }
+            unresolved.extend(
+                impl_parameters
+                    .into_iter()
+                    .filter(|name| !substitutions.iter().any(|(from, _)| from == name)),
+            );
+            break;
+        }
+        parent = node.parent();
+    }
+    if written
+        .split(|character: char| !is_ident(character))
+        .any(|word| unresolved.iter().any(|name| name == word))
+    {
+        return None;
+    }
+    Some(replace_words(&written, &substitutions))
+}
+
+/// The closest `let (a, b) = ...` before `before` that binds `name`, with the
+/// position of `name` in the tuple.
+fn local_tuple_let_declaration<'tree>(
+    root: Node<'tree>,
+    text: &str,
+    name: &str,
+    before: usize,
+) -> Option<(Node<'tree>, usize)> {
+    let mut found: Option<(Node<'tree>, usize)> = None;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.start_byte() >= before {
+            continue;
+        }
+        if node.kind() == "let_declaration"
+            && node.end_byte() <= before
+            && let Some(pattern) = node.child_by_field_name("pattern")
+            && pattern.kind() == "tuple_pattern"
+            && node
+                .parent()
+                .is_some_and(|block| block.start_byte() <= before && before <= block.end_byte())
+            && found.is_none_or(|(previous, _)| previous.start_byte() < node.start_byte())
+        {
+            let mut cursor = pattern.walk();
+            let index = pattern
+                .named_children(&mut cursor)
+                .filter(|element| !element.kind().ends_with("comment"))
+                .position(|element| {
+                    element.utf8_text(text.as_bytes()).is_ok_and(|written| {
+                        written.strip_prefix("mut ").unwrap_or(written).trim() == name
+                    })
+                });
+            if let Some(index) = index {
+                found = Some((node, index));
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    found
 }
 
 /// The `Deref::Target` of the std types that `Option::as_deref` is used on.
@@ -7504,11 +8074,12 @@ fn std_method_result(method: &str, receiver: &StdTy) -> StdTy {
             "trim" | "trim_start" | "trim_end" | "trim_matches" | "trim_start_matches"
             | "trim_end_matches" | "as_str",
         ) => plain(Kind::Str),
-        (
-            Kind::Str | Kind::String,
-            "find" | "rfind" | "strip_prefix" | "strip_suffix" | "split_once" | "rsplit_once"
-            | "get",
-        ) => plain(Kind::Option),
+        (Kind::Str | Kind::String, "find" | "rfind" | "strip_prefix" | "strip_suffix" | "get") => {
+            plain(Kind::Option)
+        }
+        (Kind::Str | Kind::String, "split_once" | "rsplit_once") => {
+            StdTy::with_item(Kind::Option, Some("(&str, &str)".to_owned()))
+        }
         (Kind::Str | Kind::String, "parse") => plain(Kind::Result),
         (Kind::Option | Kind::Result, "iter" | "iter_mut" | "into_iter") => same(Kind::Iterator),
         (
@@ -7852,6 +8423,35 @@ fn std_type_source(ty: &str) -> Option<PathBuf> {
         _ => return None,
     };
     rust_source_file(relative)
+}
+
+/// The names of the traits that `text` implements for `ty`
+/// (`impl<E> Engine for GeneralPurpose`).
+fn implemented_traits(text: &str, ty: &str) -> Vec<String> {
+    let Some(tree) = parse_tree(text) else {
+        return Vec::new();
+    };
+    let mut traits = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "impl_item"
+            && let Some(implemented) = node
+                .child_by_field_name("trait")
+                .and_then(|written| written.utf8_text(text.as_bytes()).ok())
+                .and_then(named_type)
+            && node
+                .child_by_field_name("type")
+                .and_then(|written| written.utf8_text(text.as_bytes()).ok())
+                .and_then(named_type)
+                .as_deref()
+                == Some(ty)
+        {
+            traits.push(implemented);
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    traits
 }
 
 fn member_declarations(path: &Path, text: &str, ty: &str, name: &str) -> Vec<Declaration> {
@@ -9544,6 +10144,251 @@ mod tests {
         assert_eq!(definitions[0].line, 3);
         let hover = engine.hover(&main, source, 1, column).unwrap();
         assert!(hover.markdown.contains("pub fn build"), "{hover:?}");
+    }
+
+    #[test]
+    fn member_definition_picks_the_imported_type_among_same_named_types() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let src = root.path().join("src");
+        std::fs::write(
+            src.join("lib.rs"),
+            "pub mod request;\npub mod response;\npub mod consumer;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("request.rs"),
+            "pub struct Parts {\n    pub headers: u8,\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("response.rs"),
+            "pub struct Parts {\n    pub headers: u8,\n}\n",
+        )
+        .unwrap();
+        let source = "use crate::request::Parts;\npub fn read(parts: &Parts) -> u8 {\n    parts.headers\n}\n";
+        let consumer = src.join("consumer.rs");
+        std::fs::write(&consumer, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let column = source.lines().nth(2).unwrap().find("headers").unwrap() as u32 + 1;
+        let definitions = engine.definition(&consumer, source, 2, column);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert_eq!(
+            definitions[0].path,
+            src.join("request.rs").canonicalize().unwrap()
+        );
+        let hover = engine.hover(&consumer, source, 2, column).unwrap();
+        assert!(hover.markdown.contains("pub headers"), "{hover:?}");
+    }
+
+    #[test]
+    fn member_chain_through_field_try_and_tuple_resolves_each_method() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let source = "pub struct Value;\n\
+impl Value {\n    pub fn to_str(&self) -> Result<&str, ()> { Ok(\"\") }\n}\n\
+pub struct HeaderMap<T = Value> { items: Vec<T> }\n\
+impl<T> HeaderMap<T> {\n    pub fn get(&self, key: &str) -> Option<&T> { None }\n}\n\
+pub struct Parts { pub headers: HeaderMap<Value> }\n\
+pub fn read(parts: &Parts) -> Option<String> {\n\
+    let value = parts.headers.get(\"a\")?.to_str().ok()?;\n\
+    let (scheme, rest) = value.split_once(' ')?;\n\
+    Some(rest.to_owned())\n}\n";
+        let lib = root.path().join("src/lib.rs");
+        std::fs::write(&lib, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let lines: Vec<_> = source.lines().collect();
+        let line_of = |needle: &str| lines.iter().position(|line| line.contains(needle)).unwrap();
+        let read = line_of("let value");
+        let column = lines[read].find(".get(").unwrap() as u32 + 2;
+        let definitions = engine.definition(&lib, source, read as u32, column);
+        assert_eq!(definitions.len(), 1, "get: {definitions:?}");
+        assert_eq!(definitions[0].line as usize, line_of("pub fn get"));
+        let column = lines[read].find("to_str").unwrap() as u32 + 1;
+        let definitions = engine.definition(&lib, source, read as u32, column);
+        assert_eq!(definitions.len(), 1, "to_str: {definitions:?}");
+        assert_eq!(definitions[0].line as usize, line_of("pub fn to_str"));
+        if rust_source_file("core/src/str/mod.rs").is_some() {
+            let split = line_of("let (scheme");
+            let column = lines[split].find("split_once").unwrap() as u32 + 1;
+            assert_eq!(
+                engine.definition(&lib, source, split as u32, column).len(),
+                1
+            );
+            let last = line_of("Some(rest");
+            let column = lines[last].find("to_owned").unwrap() as u32 + 1;
+            let definitions = engine.definition(&lib, source, last as u32, column);
+            assert_eq!(definitions.len(), 1, "to_owned: {definitions:?}");
+        }
+    }
+
+    #[test]
+    fn constants_written_by_an_item_macro_are_indexed() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let source = "macro_rules! headers {\n    ($( $(#[$docs:meta])* ($konst:ident, $upcase:ident, $bytes:literal); )+) => {\n        $(\n            pub const $upcase: HeaderName = HeaderName::new(StandardHeader::$konst);\n        )+\n    };\n}\n\nheaders! {\n    /// Credentials.\n    (Authorization, AUTHORIZATION, b\"authorization\");\n    (Allow, ALLOW, b\"allow\");\n}\n\nfn main() { let name = AUTHORIZATION; }\n";
+        let lib = root.path().join("src/lib.rs");
+        std::fs::write(&lib, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let lines: Vec<_> = source.lines().collect();
+        let line = lines.len() - 1;
+        let column = lines[line].find("AUTHORIZATION").unwrap() as u32 + 1;
+        let definitions = engine.definition(&lib, source, line as u32, column);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert_eq!(definitions[0].line, 10);
+        let hover = engine.hover(&lib, source, line as u32, column).unwrap();
+        assert!(
+            hover.markdown.contains("const AUTHORIZATION: HeaderName"),
+            "{}",
+            hover.markdown
+        );
+    }
+
+    #[test]
+    fn provided_trait_method_resolves_on_a_constant_of_the_implementing_type() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let src = root.path().join("src");
+        std::fs::write(src.join("lib.rs"), "pub mod alphabet;\npub mod engine;\n").unwrap();
+        std::fs::write(
+            src.join("alphabet.rs"),
+            "pub struct Alphabet;\npub const STANDARD: Alphabet = Alphabet;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("engine.rs"),
+            "pub trait Engine {\n    fn decode(&self, input: &str) -> Result<Vec<u8>, ()> { Ok(Vec::new()) }\n}\n\
+pub struct GeneralPurpose;\nimpl Engine for GeneralPurpose {}\n\
+pub const STANDARD: GeneralPurpose = GeneralPurpose;\n",
+        )
+        .unwrap();
+        let source = "use crate::engine::{Engine, STANDARD};\nfn run() {\n    let bytes = STANDARD.decode(\"a\").ok();\n}\n";
+        let consumer = src.join("consumer.rs");
+        std::fs::write(&consumer, source).unwrap();
+        std::fs::write(
+            src.join("lib.rs"),
+            "pub mod alphabet;\npub mod engine;\npub mod consumer;\n",
+        )
+        .unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let line = source.lines().nth(2).unwrap();
+        let column = line.find("decode").unwrap() as u32 + 1;
+        let definitions = engine.definition(&consumer, source, 2, column);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert_eq!(
+            definitions[0].path,
+            src.join("engine.rs").canonicalize().unwrap()
+        );
+        assert_eq!(definitions[0].line, 1);
+        if rust_source_file("core/src/result.rs").is_some() {
+            let column = line.find("ok()").unwrap() as u32 + 1;
+            let definitions = engine.definition(&consumer, source, 2, column);
+            assert_eq!(definitions.len(), 1, "ok: {definitions:?}");
+        }
+    }
+
+    #[test]
+    fn path_attribute_module_belongs_to_the_innermost_package() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("examples/app");
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(app.join("tests/feature")).unwrap();
+        std::fs::create_dir_all(app.join("tests/support")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"outer\"\n\n[workspace]\nmembers = [\"examples/app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "").unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        std::fs::write(app.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            app.join("tests/feature/main.rs"),
+            "#[path = \"../support/mod.rs\"]\nmod support;\nmod auth;\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("tests/support/mod.rs"), "pub async fn call() {}\n").unwrap();
+        let source = "use crate::support::*;\nasync fn check() {\n    call().await;\n}\n";
+        let auth = app.join("tests/feature/auth.rs");
+        std::fs::write(&auth, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let support = app.join("tests/support/mod.rs");
+        assert_eq!(engine.crate_for(&support), "app");
+        let messages: Vec<_> = engine
+            .diagnostics(&auth, source)
+            .into_iter()
+            .map(|problem| problem.message)
+            .collect();
+        assert!(messages.is_empty(), "{messages:?}");
+        let column = source.lines().nth(2).unwrap().find("call").unwrap() as u32 + 1;
+        assert_eq!(engine.definition(&auth, source, 2, column).len(), 1);
+    }
+
+    #[test]
+    fn opening_a_file_of_an_unlisted_nested_package_leaves_the_outer_crate_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let nested = root.path().join("bench/other");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(nested.join("src")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"outer\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("lib.rs"),
+            "pub mod http;\npub mod prelude {\n    pub use crate::http::Json;\n}\npub mod consumer;\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("http.rs"), "pub struct Json;\n").unwrap();
+        let source = "use crate::prelude::*;\nfn f() -> Option<Json> { None }\n";
+        let consumer = src.join("consumer.rs");
+        std::fs::write(&consumer, source).unwrap();
+        std::fs::write(nested.join("Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        let other = nested.join("src/lib.rs");
+        let other_text = "pub mod http;\npub mod config;\n";
+        std::fs::write(&other, other_text).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let column = source.lines().nth(1).unwrap().find("Json").unwrap() as u32 + 1;
+        assert_eq!(engine.definition(&consumer, source, 1, column).len(), 1);
+
+        engine.sync_document(&other, other_text);
+        assert_ne!(engine.crate_for(&other), "outer");
+        let definitions = engine.definition(&consumer, source, 1, column);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert!(definitions[0].path.ends_with("src/http.rs"));
     }
 
     #[test]
@@ -11422,6 +12267,43 @@ impl Migrator {\n\
         assert_eq!(definitions.len(), 1, "{definitions:?}");
         assert_eq!(
             definitions[0].path.canonicalize().unwrap(),
+            lib.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn renamed_own_library_resolves_from_the_binary_before_a_same_named_function() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src/config")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"blog\"\n\n[lib]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let lib = root.path().join("src/lib.rs");
+        std::fs::write(&lib, "pub mod config;\npub async fn run() {}\n").unwrap();
+        std::fs::write(root.path().join("src/config/mod.rs"), "pub mod app;\n").unwrap();
+        std::fs::write(
+            root.path().join("src/config/app.rs"),
+            "pub fn app() -> u8 { 1 }\n",
+        )
+        .unwrap();
+        let main = root.path().join("src/main.rs");
+        let source = "async fn main() {\n    app::run().await\n}\n";
+        std::fs::write(&main, source).unwrap();
+
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+        let definitions = engine.definition(&main, source, 1, 5);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert_eq!(
+            definitions[0].path.canonicalize().unwrap(),
+            lib.canonicalize().unwrap()
+        );
+        let run = engine.definition(&main, source, 1, 10);
+        assert_eq!(run.len(), 1, "{run:?}");
+        assert_eq!(
+            run[0].path.canonicalize().unwrap(),
             lib.canonicalize().unwrap()
         );
     }

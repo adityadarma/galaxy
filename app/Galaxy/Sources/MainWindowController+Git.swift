@@ -216,7 +216,12 @@ extension MainWindowController {
             refreshTabBar()
             return
         }
-        statusBar.showGit(branch: status.branch, changedCount: status.changedPaths.count)
+        statusBar.showGit(
+            branch: status.branch,
+            changedCount: status.changedPaths.count,
+            ahead: status.ahead,
+            behind: status.behind
+        )
 
         var map: [String: GitFileStatus] = [:]
         for change in status.changes {
