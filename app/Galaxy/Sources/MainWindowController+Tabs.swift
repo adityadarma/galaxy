@@ -74,6 +74,7 @@ extension MainWindowController {
         }
         showEditorTerminal(for: tab)
         showEditorGitGraph(for: tab)
+        showEditorChanges(for: tab)
         showEditorMedia(for: tab)
         showEmptyEditor(false)
         if tab.terminal != nil {
@@ -82,6 +83,9 @@ extension MainWindowController {
         } else if tab.isGitGraph {
             if isFindVisible { closeFind(nil) }
             gitGraphPanel.focus()
+        } else if let changes = tab.changesView {
+            if isFindVisible { closeFind(nil) }
+            changes.focus()
         } else if tab.mediaURL != nil {
             if isFindVisible { closeFind(nil) }
             mediaViewer.focus()
@@ -150,6 +154,7 @@ extension MainWindowController {
             if !keepTerminal { handle.kill() }
         }
         if tabs[index].isGitGraph, activeIndex == index { showEditorGitGraph(for: nil) }
+        if tabs[index].changesSource != nil, activeIndex == index { showEditorChanges(for: nil) }
         editorView.flushPendingUpdates()
         // A document that another tab still shows is not closed: no prompt.
         let shared = isDocumentShared(tabs[index])
@@ -232,7 +237,8 @@ extension MainWindowController {
                 isTerminal: tab.terminal != nil,
                 glyphName: tab.diffBase == nil ? nil : tab.title,
                 isGitGraph: tab.isGitGraph,
-                isPinned: tab.isPinned
+                isPinned: tab.isPinned,
+                isChanges: tab.changesSource != nil
             )
         }
     }
@@ -301,6 +307,7 @@ extension MainWindowController {
         if isFindVisible { closeFind(nil) }
         showEditorTerminal(for: nil)
         showEditorGitGraph(for: nil)
+        showEditorChanges(for: nil)
         showEditorMedia(for: nil)
         showEmptyEditor(true)
         if isDiffPaneShown { leaveDiffPane() }

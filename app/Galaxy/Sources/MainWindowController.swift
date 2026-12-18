@@ -104,6 +104,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     let editorTerminalView = TerminalView()
     let outputPanel = OutputPanel()
     let gitGraphPanel = GitGraphPanel()
+    /// The changes view of the active tab, while that tab is a changes tab.
+    var shownChangesView: GitChangesView?
     /// Shows the active tab when it is a picture or a PDF.
     let mediaViewer = MediaViewerView()
     /// Covers the editor while no tab is open.
@@ -593,6 +595,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         titleBar.onSearch = { [weak self] in self?.showQuickAccess(nil) }
         gitGraphPanel.onMessage = { [weak self] message in self?.notifyGitMessage(message) }
         gitGraphPanel.onRepositoryChanged = { [weak self] in self?.refreshGitStatus() }
+        gitGraphPanel.onOpenChanges = { [weak self] source in self?.openGitChanges(source) }
         titleBar.setSidebarVisible(true)
         titleBar.setPanelVisible(false)
         sourceControl.onOpen = { [weak self] relPath in

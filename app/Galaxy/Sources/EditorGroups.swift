@@ -193,7 +193,7 @@ final class EditorGroupPane: NSView {
                 placeholder.stringValue = ""
             } else if tab?.isGitGraph == true {
                 placeholder.stringValue = "Git Graph"
-            } else if let tab, tab.mediaURL != nil {
+            } else if let tab, tab.mediaURL != nil || tab.changesSource != nil {
                 placeholder.stringValue = tab.title
             } else {
                 placeholder.stringValue = "Terminal"

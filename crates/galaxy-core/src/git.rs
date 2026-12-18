@@ -898,7 +898,8 @@ pub struct GitFileDiff {
     pub path: String,
     /// Where a renamed or copied file came from.
     pub old_path: Option<String>,
-    /// `A`dded, `M`odified, `D`eleted, `R`enamed, `C`opied, `T`ype changed.
+    /// `A`dded, `M`odified, `D`eleted, `R`enamed, `C`opied, `T`ype changed,
+    /// `U`ntracked (working tree only).
     pub status: char,
 }
 
@@ -916,7 +917,12 @@ pub fn compare_files(root: &Path, from: &str, to: &str) -> io::Result<Vec<GitFil
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_name_status(&output.stdout))
+}
+
+/// Reads `git diff --name-status -z` output, sorted by path.
+fn parse_name_status(stdout: &[u8]) -> Vec<GitFileDiff> {
+    let text = String::from_utf8_lossy(stdout);
     let mut fields = text.split('\0').filter(|field| !field.is_empty());
     let mut files = Vec::new();
     while let Some(status) = fields.next() {
@@ -938,11 +944,32 @@ pub fn compare_files(root: &Path, from: &str, to: &str) -> io::Result<Vec<GitFil
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
+    files
 }
 
 /// The most diff text shown for one file.
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
+
+/// The repository's top directory. `git diff --name-status` lists paths
+/// relative to it, so path-taking commands must run there too, or a
+/// workspace that is a subfolder of the repository would not find them.
+pub fn repo_toplevel(root: &Path) -> io::Result<PathBuf> {
+    let output = git_output(root, &["rev-parse", "--show-toplevel"], LOCAL_TIMEOUT)?;
+    if !output.status.success() {
+        return Err(io::Error::other("not a git repository"));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(PathBuf::from(text.trim_end_matches(['\n', '\r'])))
+}
+
+/// `bytes` as text, cut at `MAX_DIFF_BYTES`.
+fn capped_text(bytes: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_DIFF_BYTES)]).into_owned();
+    if bytes.len() > MAX_DIFF_BYTES {
+        text.push_str("\n… diff truncated …\n");
+    }
+    text
+}
 
 /// Unified diff of one file between commits `from` and `to`.
 pub fn compare_diff(
@@ -957,6 +984,7 @@ pub fn compare_diff(
     if path.is_empty() || path.contains('\0') || old_path.is_some_and(|p| p.contains('\0')) {
         return Err(io::Error::other("invalid path"));
     }
+    let top = repo_toplevel(root)?;
     let mut args = vec![
         "diff",
         "--no-color",
@@ -970,19 +998,257 @@ pub fn compare_diff(
         args.push(old);
     }
     args.push(path);
-    let output = git_output(root, &args, LOCAL_TIMEOUT)?;
+    diff_text(&top, &args, false)
+}
+
+/// Runs a `git diff` and returns its text, cut at `MAX_DIFF_BYTES`.
+/// `--no-index` exits with 1 when the files differ, which is not a failure.
+fn diff_text(root: &Path, args: &[&str], differences_exit_one: bool) -> io::Result<String> {
+    let output = git_output(root, args, LOCAL_TIMEOUT)?;
+    let succeeded =
+        output.status.success() || (differences_exit_one && output.status.code() == Some(1));
+    if !succeeded {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(capped_text(&output.stdout))
+}
+
+/// Id of the empty tree, the base for diffing a root commit. Asked of git
+/// because it differs between SHA-1 and SHA-256 repositories.
+fn empty_tree(root: &Path) -> io::Result<String> {
+    let output = git_output(
+        root,
+        &["hash-object", "-t", "tree", "/dev/null"],
+        LOCAL_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other("could not read the empty tree"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// What a commit's changes are measured against: its first parent, or the
+/// empty tree for a root commit.
+fn commit_base(root: &Path, rev: &str) -> io::Result<String> {
+    checked_commit_id(rev)?;
+    let output = git_output(
+        root,
+        &["rev-list", "--parents", "-n", "1", rev],
+        LOCAL_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other("unknown commit"));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    match text.split_whitespace().nth(1) {
+        Some(parent) => Ok(parent.to_owned()),
+        None => empty_tree(root),
+    }
+}
+
+/// Files a commit changed, against its first parent.
+pub fn commit_files(root: &Path, rev: &str) -> io::Result<Vec<GitFileDiff>> {
+    let base = commit_base(root, rev)?;
+    compare_files(root, &base, rev)
+}
+
+/// Unified diff of one file of a commit, against its first parent.
+pub fn commit_file_diff(
+    root: &Path,
+    rev: &str,
+    path: &str,
+    old_path: Option<&str>,
+) -> io::Result<String> {
+    let base = commit_base(root, rev)?;
+    compare_diff(root, &base, rev, path, old_path)
+}
+
+/// A file's text as of commit `rev`. Fails for a path the commit does not
+/// contain, and for binary files.
+pub fn file_at_commit(root: &Path, rev: &str, path: &str) -> io::Result<String> {
+    checked_commit_id(rev)?;
+    checked_relative_path(path)?;
+    let spec = format!("{rev}:{path}");
+    let output = git_output(root, &["cat-file", "blob", &spec], LOCAL_TIMEOUT)?;
+    if !output.status.success() {
+        return Err(io::Error::other("file not found in this commit"));
+    }
+    if output.stdout.contains(&0) {
+        return Err(io::Error::other("binary file"));
+    }
+    Ok(capped_text(&output.stdout))
+}
+
+/// A commit's metadata and full message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitDetail {
+    pub hash: String,
+    pub parents: Vec<String>,
+    pub author: String,
+    pub email: String,
+    /// Unix seconds, author date.
+    pub timestamp: i64,
+    pub message: String,
+}
+
+pub fn commit_detail(root: &Path, rev: &str) -> io::Result<GitCommitDetail> {
+    checked_commit_id(rev)?;
+    let output = git_output(
+        root,
+        &[
+            "show",
+            "-s",
+            "--no-color",
+            "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%B",
+            rev,
+        ],
+        LOCAL_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other("unknown commit"));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut fields = text.splitn(6, '\0');
+    let (Some(hash), Some(parents), Some(author), Some(email), Some(time), Some(message)) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(io::Error::other("unknown commit"));
+    };
+    Ok(GitCommitDetail {
+        hash: hash.to_owned(),
+        parents: parents.split_whitespace().map(str::to_owned).collect(),
+        author: author.to_owned(),
+        email: email.to_owned(),
+        timestamp: time.parse().unwrap_or(0),
+        message: message.trim_end().to_owned(),
+    })
+}
+
+/// `HEAD`, or the empty tree in a repository without commits.
+fn head_or_empty_tree(root: &Path) -> io::Result<String> {
+    let output = git_output(
+        root,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        LOCAL_TIMEOUT,
+    )?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        empty_tree(root)
+    }
+}
+
+/// A path inside the repository, as git lists them.
+fn checked_relative_path(path: &str) -> io::Result<()> {
+    let outside = Path::new(path).is_absolute()
+        || Path::new(path)
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir));
+    if path.is_empty() || path.contains('\0') || outside {
+        return Err(io::Error::other("invalid path"));
+    }
+    Ok(())
+}
+
+/// Files that differ between `HEAD` and the working tree: staged and
+/// unstaged changes, plus untracked files (status `U`).
+pub fn working_tree_files(root: &Path) -> io::Result<Vec<GitFileDiff>> {
+    let top = repo_toplevel(root)?;
+    let root = top.as_path();
+    let base = head_or_empty_tree(root)?;
+    let output = git_output(
+        root,
+        &["diff", "--name-status", "-z", "--find-renames", &base],
+        LOCAL_TIMEOUT,
+    )?;
     if !output.status.success() {
         return Err(io::Error::other(
             String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         ));
     }
-    let truncated = output.stdout.len() > MAX_DIFF_BYTES;
-    let bytes = &output.stdout[..output.stdout.len().min(MAX_DIFF_BYTES)];
-    let mut text = String::from_utf8_lossy(bytes).into_owned();
-    if truncated {
-        text.push_str("\n… diff truncated …\n");
+    let mut files = parse_name_status(&output.stdout);
+    let untracked = git_output(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        LOCAL_TIMEOUT,
+    )?;
+    if !untracked.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&untracked.stderr).trim().to_owned(),
+        ));
     }
-    Ok(text)
+    for path in String::from_utf8_lossy(&untracked.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+    {
+        files.push(GitFileDiff {
+            path: path.to_owned(),
+            old_path: None,
+            status: 'U',
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// Unified diff of one file between `HEAD` and the working tree.
+pub fn working_tree_diff(root: &Path, path: &str, old_path: Option<&str>) -> io::Result<String> {
+    checked_relative_path(path)?;
+    if let Some(old) = old_path {
+        checked_relative_path(old)?;
+    }
+    let top = repo_toplevel(root)?;
+    let root = top.as_path();
+    let untracked = git_output(
+        root,
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            path,
+        ],
+        LOCAL_TIMEOUT,
+    )?;
+    if untracked.status.success() && !untracked.stdout.is_empty() {
+        return diff_text(
+            root,
+            &[
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--no-ext-diff",
+                "--",
+                "/dev/null",
+                path,
+            ],
+            true,
+        );
+    }
+    let base = head_or_empty_tree(root)?;
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--find-renames",
+        base.as_str(),
+        "--",
+    ];
+    if let Some(old) = old_path {
+        args.push(old);
+    }
+    args.push(path);
+    diff_text(root, &args, false)
 }
 
 /// Creates `name` at commit `rev` and switches to it.
@@ -3092,6 +3358,173 @@ mod tests {
         assert!(renamed.contains("rename from old.txt"), "{renamed}");
         assert!(compare_files(d, &from, "--help").is_err());
         assert!(compare_diff(d, &from, &to, "", None).is_err());
+    }
+
+    #[test]
+    fn lists_and_diffs_the_files_of_one_commit() {
+        let repo = identified_repo();
+        let d = repo.path();
+        let root = commit_file(d, "a.txt", "one\n", "root commit");
+        let files = commit_files(d, &root).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| (f.path.as_str(), f.status))
+                .collect::<Vec<_>>(),
+            [("a.txt", 'A')]
+        );
+        let diff = commit_file_diff(d, &root, "a.txt", None).unwrap();
+        assert!(diff.contains("+one"), "{diff}");
+
+        let second = commit_file(d, "a.txt", "two\n", "second\n\nbody line");
+        let files = commit_files(d, &second).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| (f.path.as_str(), f.status))
+                .collect::<Vec<_>>(),
+            [("a.txt", 'M')]
+        );
+        let diff = commit_file_diff(d, &second, "a.txt", None).unwrap();
+        assert!(diff.contains("-one") && diff.contains("+two"), "{diff}");
+
+        let detail = commit_detail(d, &second).unwrap();
+        assert_eq!(detail.hash, second);
+        assert_eq!(detail.parents, std::slice::from_ref(&root));
+        assert_eq!(detail.author, "Test");
+        assert_eq!(detail.email, "t@example.com");
+        assert_eq!(detail.message, "second\n\nbody line");
+        assert!(commit_detail(d, &root).unwrap().parents.is_empty());
+        assert!(commit_detail(d, "--help").is_err());
+        assert!(commit_files(d, "--help").is_err());
+    }
+
+    #[test]
+    fn working_tree_covers_staged_unstaged_and_untracked_files() {
+        let repo = identified_repo();
+        let d = repo.path();
+        fs::write(d.join("b.txt"), "b\n").unwrap();
+        commit_file(d, "a.txt", "one\n", "base");
+        fs::write(d.join("a.txt"), "changed\n").unwrap();
+        fs::remove_file(d.join("b.txt")).unwrap();
+        fs::write(d.join("c.txt"), "staged\n").unwrap();
+        run(d, ["add", "c.txt"]);
+        fs::write(d.join("u.txt"), "untracked\n").unwrap();
+
+        let files = working_tree_files(d).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| (f.path.as_str(), f.status))
+                .collect::<Vec<_>>(),
+            [
+                ("a.txt", 'M'),
+                ("b.txt", 'D'),
+                ("c.txt", 'A'),
+                ("u.txt", 'U')
+            ]
+        );
+        assert!(
+            working_tree_diff(d, "a.txt", None)
+                .unwrap()
+                .contains("+changed")
+        );
+        assert!(working_tree_diff(d, "b.txt", None).unwrap().contains("-b"));
+        assert!(
+            working_tree_diff(d, "c.txt", None)
+                .unwrap()
+                .contains("+staged")
+        );
+        let untracked = working_tree_diff(d, "u.txt", None).unwrap();
+        assert!(
+            untracked.contains("new file") && untracked.contains("+untracked"),
+            "{untracked}"
+        );
+
+        assert!(working_tree_diff(d, "../outside", None).is_err());
+        assert!(working_tree_diff(d, "/etc/hosts", None).is_err());
+        assert!(working_tree_diff(d, "", None).is_err());
+    }
+
+    #[test]
+    fn working_tree_files_work_before_the_first_commit() {
+        let repo = identified_repo();
+        let d = repo.path();
+        fs::write(d.join("staged.txt"), "s\n").unwrap();
+        run(d, ["add", "staged.txt"]);
+        fs::write(d.join("loose.txt"), "l\n").unwrap();
+        let files = working_tree_files(d).unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| (f.path.as_str(), f.status))
+                .collect::<Vec<_>>(),
+            [("loose.txt", 'U'), ("staged.txt", 'A')]
+        );
+        assert!(
+            working_tree_diff(d, "staged.txt", None)
+                .unwrap()
+                .contains("+s")
+        );
+    }
+
+    #[test]
+    fn reads_a_file_as_of_a_commit() {
+        let repo = identified_repo();
+        let d = repo.path();
+        let first = commit_file(d, "a.txt", "one\n", "first");
+        let second = commit_file(d, "a.txt", "two\n", "second");
+        assert_eq!(file_at_commit(d, &first, "a.txt").unwrap(), "one\n");
+        assert_eq!(file_at_commit(d, &second, "a.txt").unwrap(), "two\n");
+        assert!(file_at_commit(d, &first, "missing.txt").is_err());
+        assert!(file_at_commit(d, &first, "../a.txt").is_err());
+        assert!(file_at_commit(d, "--help", "a.txt").is_err());
+        fs::write(d.join("bin.dat"), [0u8, 1, 2]).unwrap();
+        run(d, ["add", "-A"]);
+        run(d, ["commit", "-m", "binary"]);
+        let err = file_at_commit(d, &head(d), "bin.dat").unwrap_err();
+        assert!(err.to_string().contains("binary"), "{err}");
+    }
+
+    #[test]
+    fn paths_are_repository_relative_in_a_subfolder_workspace() {
+        let repo = identified_repo();
+        let d = repo.path();
+        fs::create_dir(d.join("sub")).unwrap();
+        fs::write(d.join("top.txt"), "1\n").unwrap();
+        fs::write(d.join("sub/in.txt"), "1\n").unwrap();
+        run(d, ["add", "-A"]);
+        run(d, ["commit", "-m", "base"]);
+        let base = head(d);
+        fs::write(d.join("top.txt"), "2\n").unwrap();
+        fs::write(d.join("sub/in.txt"), "2\n").unwrap();
+        run(d, ["add", "-A"]);
+        run(d, ["commit", "-m", "change both"]);
+        let second = head(d);
+        fs::write(d.join("top_new.txt"), "n\n").unwrap();
+        fs::write(d.join("sub/new.txt"), "n\n").unwrap();
+
+        let sub = d.join("sub");
+        let committed = commit_files(&sub, &second).unwrap();
+        let paths: Vec<_> = committed.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["sub/in.txt", "top.txt"]);
+        for path in paths {
+            let diff = commit_file_diff(&sub, &second, path, None).unwrap();
+            assert!(diff.contains("+2"), "{path}: {diff}");
+        }
+        assert!(
+            compare_diff(&sub, &base, &second, "top.txt", None)
+                .unwrap()
+                .contains("+2")
+        );
+
+        let working = working_tree_files(&sub).unwrap();
+        let paths: Vec<_> = working.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["sub/new.txt", "top_new.txt"]);
+        for path in paths {
+            let diff = working_tree_diff(&sub, path, None).unwrap();
+            assert!(diff.contains("+n"), "{path}: {diff}");
+        }
     }
 
     fn commit_as(dir: &Path, name: &str, message: &str) {

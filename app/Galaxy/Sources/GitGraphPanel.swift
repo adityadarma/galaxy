@@ -195,7 +195,8 @@ final class GitGraphPanel: NSView, NSTableViewDataSource, NSTableViewDelegate, N
     private(set) var pinned: Set<String> = []
     /// The commit chosen with "Select for Compare".
     private(set) var compareBase: String?
-    private var compareController: GitCompareWindowController?
+    /// Opens what a commit, the working tree or a comparison changed, in an editor tab.
+    var onOpenChanges: ((GitChangesSource) -> Void)?
     /// Asks which kind of reset to do; nil cancels. Tests replace it.
     var chooseResetMode: (_ detail: String) -> GitResetModeInfo? = { detail in
         let alert = NSAlert()
@@ -260,6 +261,8 @@ final class GitGraphPanel: NSView, NSTableViewDataSource, NSTableViewDelegate, N
         table.backgroundColor = .clear
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.setAccessibilityIdentifier("git-graph-results")
+        table.target = self
+        table.doubleAction = #selector(rowDoubleClicked(_:))
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self
@@ -758,6 +761,10 @@ final class GitGraphPanel: NSView, NSTableViewDataSource, NSTableViewDelegate, N
         let branch = headCommit?.refs.first { $0.kind == .head }?.name ?? "HEAD"
         var items: [NSMenuItem] = []
 
+        items.append(item("View Changes") { [weak self] in
+            self?.openChanges(.commit(commit.hash))
+        })
+        items.append(.separator())
         items.append(item("Add Tag…") { [weak self] in
             self?.addTag(to: commit)
         })
@@ -865,11 +872,25 @@ final class GitGraphPanel: NSView, NSTableViewDataSource, NSTableViewDelegate, N
         return items
     }
 
+    /// Double-click shows what the commit changed, or the working-tree
+    /// changes for the Uncommitted row.
+    @objc private func rowDoubleClicked(_ sender: Any?) {
+        let row = table.clickedRow
+        guard rows.indices.contains(row) else { return }
+        if let commit = rows[row].commit {
+            openChanges(.commit(commit.hash))
+        } else {
+            openChanges(.workingTree)
+        }
+    }
+
+    func openChanges(_ source: GitChangesSource) {
+        guard workspace != nil else { return }
+        onOpenChanges?(source)
+    }
+
     func openCompare(from: String, to: String) {
-        guard let workspace else { return }
-        let controller = GitCompareWindowController(workspace: workspace, from: from, to: to)
-        compareController = controller
-        controller.showWindow(nil)
+        openChanges(.compare(from: from, to: to))
     }
 
     /// Delete / push entries for one tag. Origin entries only appear when

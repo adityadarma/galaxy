@@ -971,3 +971,52 @@ extension MainWindowController {
         }
     }
 }
+
+// MARK: Git changes tabs
+
+extension MainWindowController {
+    /// Opens what a commit, the working tree or a comparison changed, as an
+    /// editor tab. The same changes open one tab: asking again shows it.
+    func openGitChanges(_ source: GitChangesSource) {
+        guard let workspace else { return }
+        if let existing = allTabs.first(where: { $0.changesSource == source }) {
+            focusTab(existing)
+            return
+        }
+        let title = source.title
+        // `doc` is an empty buffer that is never shown, as for the Git Graph tab.
+        let tab = EditorTab(doc: bridge.newDocument(), title: title, pathComponents: [title],
+                            windowTitle: title, isPreview: false, status: "", changesSource: source)
+        let view = GitChangesView(workspace: workspace, source: source)
+        view.onOpenFile = { [weak self] relPath in
+            guard let self, let workspace = self.workspace else { return }
+            self.openWorkspaceFile(workspace, FileEntry(name: (relPath as NSString).lastPathComponent,
+                                                        relPath: relPath, isDir: false), preview: false)
+        }
+        tab.changesView = view
+        add(tab, replacing: nil)
+    }
+
+    /// Puts the active tab's changes view over the editor, or takes the
+    /// shown one away.
+    func showEditorChanges(for tab: EditorTab?) {
+        let next = tab?.changesView
+        if shownChangesView === next { return }
+        if let old = shownChangesView {
+            if (window?.firstResponder as? NSView)?.isDescendant(of: old) == true {
+                window?.makeFirstResponder(editorView)
+            }
+            old.removeFromSuperview()
+        }
+        shownChangesView = next
+        guard let next else { return }
+        next.translatesAutoresizingMaskIntoConstraints = false
+        groupChrome.addSubview(next)
+        NSLayoutConstraint.activate([
+            next.topAnchor.constraint(equalTo: tabBar.bottomAnchor),
+            next.leadingAnchor.constraint(equalTo: groupChrome.leadingAnchor),
+            next.trailingAnchor.constraint(equalTo: groupChrome.trailingAnchor),
+            next.bottomAnchor.constraint(equalTo: groupChrome.bottomAnchor),
+        ])
+    }
+}

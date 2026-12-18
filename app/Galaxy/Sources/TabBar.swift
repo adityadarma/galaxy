@@ -34,8 +34,14 @@ final class EditorTab {
     let isGitGraph: Bool
     /// A picture, PDF or SQLite database opened from disk. `doc` is again an empty buffer.
     let mediaURL: URL?
-    /// A real text document: not a terminal, the Git Graph or a picture.
-    var isDocument: Bool { terminal == nil && !isGitGraph && mediaURL == nil }
+    /// A Git changes tab shows a commit, the working tree or a comparison.
+    /// `doc` is again an empty buffer.
+    let changesSource: GitChangesSource?
+    /// The view of a changes tab. The tab owns it, so each tab keeps its own
+    /// selected file and mode; the window shows only the active tab's.
+    var changesView: GitChangesView?
+    /// A real text document: not a terminal, the Git Graph, a picture or changes.
+    var isDocument: Bool { terminal == nil && !isGitGraph && mediaURL == nil && changesSource == nil }
     /// File name shown on the tab.
     var title: String
     /// Breadcrumb for the path bar: workspace, folders, file.
@@ -93,11 +99,12 @@ final class EditorTab {
 
     init(doc: DocumentHandle, title: String, pathComponents: [String], windowTitle: String,
          isPreview: Bool, status: String, terminal: TerminalHandle? = nil, isGitGraph: Bool = false,
-         mediaURL: URL? = nil) {
+         mediaURL: URL? = nil, changesSource: GitChangesSource? = nil) {
         self.doc = doc
         self.terminal = terminal
         self.isGitGraph = isGitGraph
         self.mediaURL = mediaURL
+        self.changesSource = changesSource
         self.title = title
         self.pathComponents = pathComponents
         self.windowTitle = windowTitle
@@ -149,16 +156,20 @@ final class TabBar: NSView {
         var isTerminal = false
         /// Git Graph tab: graph icon instead of a file glyph.
         var isGitGraph = false
+        /// Git changes tab: diff icon instead of a file glyph.
+        var isChanges = false
         /// File name the glyph is chosen from, when the title has a suffix.
         var glyphName: String?
         /// Pinned: a pin replaces the close button; clicking it unpins.
         var isPinned = false
 
         init(title: String, isPreview: Bool, isEdited: Bool, isGitChanged: Bool, gitStatus: GitFileStatus = .none,
-             isTerminal: Bool = false, glyphName: String? = nil, isGitGraph: Bool = false, isPinned: Bool = false) {
+             isTerminal: Bool = false, glyphName: String? = nil, isGitGraph: Bool = false, isPinned: Bool = false,
+             isChanges: Bool = false) {
             self.isPinned = isPinned
             self.isTerminal = isTerminal
             self.isGitGraph = isGitGraph
+            self.isChanges = isChanges
             self.glyphName = glyphName
             self.title = title
             self.isPreview = isPreview
@@ -596,6 +607,10 @@ final class TabItemView: NSView {
             icon.contentTintColor = .secondaryLabelColor
         } else if item.isGitGraph {
             icon.image = NSImage(systemSymbolName: "point.3.connected.trianglepath.dotted", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+            icon.contentTintColor = .secondaryLabelColor
+        } else if item.isChanges {
+            icon.image = NSImage(systemSymbolName: "plusminus", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
             icon.contentTintColor = .secondaryLabelColor
         } else {

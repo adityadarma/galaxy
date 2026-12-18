@@ -176,6 +176,9 @@ enum Theme {
     static let diffRemoved = NSColor.systemRed.withAlphaComponent(0.16)
     static let diffAddedStrong = NSColor.systemGreen.withAlphaComponent(0.12)
     static let diffRemovedStrong = NSColor.systemRed.withAlphaComponent(0.30)
+    /// Words that differ inside a changed line of a Git diff.
+    static let diffAddedWord = NSColor.systemGreen.withAlphaComponent(0.38)
+    static let diffRemovedWord = NSColor.systemRed.withAlphaComponent(0.42)
     /// Git gutter colors. Dark follows One Dark Pro's `editorGutter.*Background`
     /// (the palette of the Galaxy Dark theme); light keeps VS Code's defaults.
     static func gitChange(_ kind: GitLineChangeKind) -> NSColor {

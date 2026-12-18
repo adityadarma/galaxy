@@ -154,6 +154,7 @@ extension MainWindowController {
         }
         showEditorTerminal(for: nil)
         showEditorGitGraph(for: nil)
+        showEditorChanges(for: nil)
         shownTab = nil
     }
 

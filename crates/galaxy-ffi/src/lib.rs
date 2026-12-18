@@ -5712,12 +5712,24 @@ pub enum GitResetModeInfo {
 }
 
 /// A file that differs between two commits. `status` is git's letter:
-/// A, M, D, R, C or T.
+/// A, M, D, R, C or T; `U` marks an untracked file in the working tree.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct GitFileDiffInfo {
     pub path: String,
     pub old_path: Option<String>,
     pub status: String,
+}
+
+/// A commit's metadata and full message.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GitCommitDetailInfo {
+    pub hash: String,
+    pub parents: Vec<String>,
+    pub author: String,
+    pub email: String,
+    /// Author time, seconds since the Unix epoch.
+    pub timestamp: i64,
+    pub message: String,
 }
 
 /// The commit behind some lines of a file (inline blame).
@@ -6522,6 +6534,87 @@ impl Workspace {
             self.inner.root(),
             &from,
             &to,
+            &path,
+            old_path.as_deref(),
+        )?)
+    }
+
+    /// Files one commit changed, against its first parent.
+    pub fn git_commit_files(&self, hash: String) -> Result<Vec<GitFileDiffInfo>, CoreError> {
+        Ok(galaxy_core::git::commit_files(self.inner.root(), &hash)?
+            .into_iter()
+            .map(|file| GitFileDiffInfo {
+                path: file.path,
+                old_path: file.old_path,
+                status: file.status.to_string(),
+            })
+            .collect())
+    }
+
+    pub fn git_commit_file_diff(
+        &self,
+        hash: String,
+        path: String,
+        old_path: Option<String>,
+    ) -> Result<String, CoreError> {
+        Ok(galaxy_core::git::commit_file_diff(
+            self.inner.root(),
+            &hash,
+            &path,
+            old_path.as_deref(),
+        )?)
+    }
+
+    /// Top directory of the repository. Paths in commit and working-tree
+    /// file lists are relative to it, which differs from the workspace root
+    /// when the workspace is a subfolder of the repository.
+    pub fn git_repo_root(&self) -> Result<String, CoreError> {
+        Ok(galaxy_core::git::repo_toplevel(self.inner.root())?
+            .to_string_lossy()
+            .into_owned())
+    }
+
+    /// A file's text as of a commit; an error for a missing or binary file.
+    pub fn git_file_at_commit(&self, hash: String, path: String) -> Result<String, CoreError> {
+        Ok(galaxy_core::git::file_at_commit(
+            self.inner.root(),
+            &hash,
+            &path,
+        )?)
+    }
+
+    pub fn git_commit_detail(&self, hash: String) -> Result<GitCommitDetailInfo, CoreError> {
+        let detail = galaxy_core::git::commit_detail(self.inner.root(), &hash)?;
+        Ok(GitCommitDetailInfo {
+            hash: detail.hash,
+            parents: detail.parents,
+            author: detail.author,
+            email: detail.email,
+            timestamp: detail.timestamp,
+            message: detail.message,
+        })
+    }
+
+    /// Files that differ between `HEAD` and the working tree, including
+    /// untracked ones.
+    pub fn git_working_tree_files(&self) -> Result<Vec<GitFileDiffInfo>, CoreError> {
+        Ok(galaxy_core::git::working_tree_files(self.inner.root())?
+            .into_iter()
+            .map(|file| GitFileDiffInfo {
+                path: file.path,
+                old_path: file.old_path,
+                status: file.status.to_string(),
+            })
+            .collect())
+    }
+
+    pub fn git_working_tree_diff(
+        &self,
+        path: String,
+        old_path: Option<String>,
+    ) -> Result<String, CoreError> {
+        Ok(galaxy_core::git::working_tree_diff(
+            self.inner.root(),
             &path,
             old_path.as_deref(),
         )?)

@@ -133,7 +133,7 @@ final class GitGraphPanelTests: XCTestCase {
         XCTAssertTrue(panel.contextItems(forRow: 0).isEmpty, "uncommitted row is not a commit")
         let titles = panel.contextItems(forRow: 1).map(\.title)
         XCTAssertEqual(titles.filter { !$0.isEmpty }, [
-            "Add Tag…", "Create Branch…",
+            "View Changes", "Add Tag…", "Create Branch…",
             "Checkout Branch \"feature\"", "Checkout Commit (Detached)",
             "Cherry Pick…", "Create Fixup Commit", "Create Squash Commit", "Revert…", "Drop…",
             "Merge into current branch…", "Rebase current branch on this Commit…",
@@ -431,17 +431,263 @@ final class GitGraphPanelTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("a.txt"), encoding: .utf8), "dirty\n")
     }
 
-    func testCompareWindowListsAndDiffsChangedFiles() throws {
+    func testCompareSourceListsTheFilesThatDifferBetweenTwoCommits() throws {
         let dir = try makeRepo()
         defer { try? FileManager.default.removeItem(at: dir) }
         try commitFile(dir, "a.txt", "one\n", "one")
         try commitFile(dir, "a.txt", "two\n", "two")
         let ws = try CoreBridge().core.openWorkspace(path: dir.path)
         let log = try ws.gitLogGraph(limit: 10)
-        let window = GitCompareWindowController(workspace: ws, from: log[1].hash, to: log[0].hash)
-        XCTAssertTrue(waitUntil { !window.files.isEmpty })
-        XCTAssertEqual(window.files.map(\.path), ["a.txt"])
-        XCTAssertEqual(window.files.first?.status, "M")
+        let view = GitChangesView(workspace: ws, source: .compare(from: log[1].hash, to: log[0].hash))
+        XCTAssertTrue(waitUntil { !view.files.isEmpty })
+        XCTAssertEqual(view.files.map(\.path), ["a.txt"])
+        XCTAssertEqual(view.files.first?.status, "M")
+        XCTAssertTrue(waitUntil { view.shownText.contains("+two") }, view.shownText)
+        XCTAssertTrue(view.source.title.hasPrefix("Compare "))
+    }
+
+    func testChangesWindowShowsACommitsFilesAndMessage() throws {
+        let dir = try makeRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try commitFile(dir, "a.txt", "one\n", "first")
+        try commitFile(dir, "b.txt", "bee\n", "second commit")
+        let ws = try CoreBridge().core.openWorkspace(path: dir.path)
+        let log = try ws.gitLogGraph(limit: 10)
+        let view = GitChangesView(workspace: ws, source: .commit(log[0].hash))
+        XCTAssertTrue(waitUntil { !view.files.isEmpty })
+        XCTAssertEqual(view.files.map(\.path), ["b.txt"])
+        XCTAssertEqual(view.files.first?.status, "A")
+        XCTAssertEqual(view.detail?.message, "second commit")
+        XCTAssertEqual(view.detail?.author, "T")
+    }
+
+    func testChangesWindowShowsWorkingTreeIncludingUntrackedFiles() throws {
+        let dir = try makeRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try commitFile(dir, "a.txt", "one\n", "first")
+        try "two\n".write(to: dir.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        try "new\n".write(to: dir.appendingPathComponent("n.txt"), atomically: true, encoding: .utf8)
+        let ws = try CoreBridge().core.openWorkspace(path: dir.path)
+        let view = GitChangesView(workspace: ws, source: .workingTree)
+        XCTAssertTrue(waitUntil { !view.files.isEmpty })
+        XCTAssertEqual(view.files.map { "\($0.status) \($0.path)" }, ["M a.txt", "U n.txt"])
+        XCTAssertNil(view.detail)
+    }
+
+    func testSideBySidePairsRemovedAndAddedLinesAndNumbersThem() {
+        let diff = """
+        diff --git a/a.txt b/a.txt
+        index 111..222 100644
+        --- a/a.txt
+        +++ b/a.txt
+        @@ -3,4 +3,5 @@
+         keep
+        -old one
+        -old two
+        +new one
+        +new two
+        +new three
+         tail
+        """
+        let rows = GitSideBySide.rows(from: diff)
+        let start = GitSideBySide.hunkStart("@@ -3,4 +3,5 @@")
+        XCTAssertEqual(start.0, 3)
+        XCTAssertEqual(start.1, 3)
+        XCTAssertEqual(rows.count, 6, "header, keep, three pairs, tail")
+        XCTAssertEqual(rows[0].left.kind, .header)
+        XCTAssertEqual(rows[1].left, GitSideBySideLine(number: 3, text: "keep", kind: .context))
+        XCTAssertEqual(rows[2].left, GitSideBySideLine(number: 4, text: "old one", kind: .removed))
+        XCTAssertEqual(rows[2].right, GitSideBySideLine(number: 4, text: "new one", kind: .added))
+        XCTAssertEqual(rows[4].left, .blank, "more added than removed leaves the old side empty")
+        XCTAssertEqual(rows[4].right.number, 6)
+        XCTAssertEqual(rows[5].left.number, 6)
+        XCTAssertEqual(rows[5].right.number, 7)
+        let sides = GitSideBySide.attributed(rows)
+        XCTAssertEqual(sides.left.string.split(separator: "\n", omittingEmptySubsequences: false).count,
+                       sides.right.string.split(separator: "\n", omittingEmptySubsequences: false).count)
+    }
+
+    func testSideBySideKeepsRenameHeaderAndIgnoresNoNewlineMarker() {
+        let rows = GitSideBySide.rows(from: "diff --git a/x b/y\nsimilarity index 90%\nrename from x\nrename to y\n@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n")
+        XCTAssertEqual(rows.filter { $0.left.kind == .header }.count, 4)
+        XCTAssertEqual(rows.last?.left.text, "a")
+        XCTAssertEqual(rows.last?.right.text, "b")
+        XCTAssertTrue(GitSideBySide.rows(from: "").isEmpty)
+    }
+
+    func testWorkspaceRelativePathIsNilOutsideTheWorkspace() {
+        XCTAssertEqual(GitChangesView.workspaceRelativePath(of: "/r/sub/a.txt", root: "/r/sub"), "a.txt")
+        XCTAssertEqual(GitChangesView.workspaceRelativePath(of: "/r/sub/d/a.txt", root: "/r/sub/"), "d/a.txt")
+        XCTAssertNil(GitChangesView.workspaceRelativePath(of: "/r/top.txt", root: "/r/sub"))
+        XCTAssertNil(GitChangesView.workspaceRelativePath(of: "/r/subway/a.txt", root: "/r/sub"))
+    }
+
+    func testChangesWindowModesAndFileMenu() throws {
+        let dir = try makeRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try commitFile(dir, "a.txt", "one\n", "first")
+        try commitFile(dir, "a.txt", "two\n", "second")
+        let ws = try CoreBridge().core.openWorkspace(path: dir.path)
+        let log = try ws.gitLogGraph(limit: 10)
+        let view = GitChangesView(workspace: ws, source: .commit(log[0].hash))
+        XCTAssertTrue(waitUntil { !view.files.isEmpty })
+        XCTAssertTrue(waitUntil { view.shownText.contains("+two") }, view.shownText)
+
+        view.setMode(.sideBySide)
+        XCTAssertTrue(waitUntil { view.sideTexts.right.contains("two") }, "\(view.sideTexts)")
+        XCTAssertTrue(view.sideTexts.left.contains("one"))
+
+        view.setMode(.file)
+        XCTAssertTrue(waitUntil { view.shownText == "two\n" }, view.shownText)
+
+        var opened: [String] = []
+        view.onOpenFile = { opened.append($0) }
+        let items = view.contextItems(forRow: 0)
+        XCTAssertEqual(items.map(\.title).filter { !$0.isEmpty }, ["Open File", "Reveal in Finder", "Copy Path"])
+        XCTAssertTrue(waitUntil { view.contextItems(forRow: 0).first?.isEnabled == true })
+        let open = try XCTUnwrap(view.contextItems(forRow: 0).first)
+        _ = open.target?.perform(open.action, with: open)
+        XCTAssertEqual(opened, ["a.txt"])
+        XCTAssertTrue(view.contextItems(forRow: 5).isEmpty)
+    }
+
+    func testWordDiffMarksOnlyTheWordsThatChanged() {
+        let changed = GitWordDiff.changedRanges(old: "let total = price * 2", new: "let total = cost * 2")
+        let old = "let total = price * 2" as NSString
+        let new = "let total = cost * 2" as NSString
+        XCTAssertEqual(changed.old.map { old.substring(with: $0) }, ["price"])
+        XCTAssertEqual(changed.new.map { new.substring(with: $0) }, ["cost"])
+        XCTAssertTrue(GitWordDiff.changedRanges(old: "same", new: "same").old.isEmpty)
+    }
+
+    func testWordDiffSkipsLinesThatShareNoWordAndHandlesInsertions() {
+        let unrelated = GitWordDiff.changedRanges(old: "alpha beta", new: "gamma delta")
+        XCTAssertTrue(unrelated.old.isEmpty && unrelated.new.isEmpty, "a fully rewritten line is not marked word by word")
+        let added = GitWordDiff.changedRanges(old: "call(a)", new: "call(a, b)")
+        let new = "call(a, b)" as NSString
+        XCTAssertTrue(added.old.isEmpty)
+        XCTAssertEqual(added.new.map { new.substring(with: $0) }.joined(), ", b")
+        let tooLong = String(repeating: "x ", count: 500)
+        XCTAssertTrue(GitWordDiff.changedRanges(old: tooLong, new: tooLong + "y").new.isEmpty, "long lines are skipped")
+    }
+
+    func testWordDiffUsesUTF16RangesForNonLatinText() {
+        let old = "kopi 😀 panas" as NSString
+        let new = "kopi 😀 dingin" as NSString
+        let changed = GitWordDiff.changedRanges(old: old as String, new: new as String)
+        XCTAssertEqual(changed.old.map { old.substring(with: $0) }, ["panas"])
+        XCTAssertEqual(changed.new.map { new.substring(with: $0) }, ["dingin"])
+    }
+
+    func testUnifiedDiffHighlightsChangedWordsButNotContextOrHeaders() {
+        let diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n-let x = price\n+let x = cost\n same\n"
+        let text = GitDiffText.attributed(diff)
+        let string = text.string as NSString
+        let oldWord = string.range(of: "price")
+        let newWord = string.range(of: "cost")
+        XCTAssertEqual(text.attribute(.backgroundColor, at: oldWord.location, effectiveRange: nil) as? NSColor,
+                       Theme.diffRemovedWord)
+        XCTAssertEqual(text.attribute(.backgroundColor, at: newWord.location, effectiveRange: nil) as? NSColor,
+                       Theme.diffAddedWord)
+        let shared = string.range(of: "let x =", options: [], range: NSRange(location: oldWord.location - 8, length: 8))
+        XCTAssertEqual(text.attribute(.backgroundColor, at: shared.location, effectiveRange: nil) as? NSColor,
+                       Theme.diffRemoved, "unchanged words keep the plain line color")
+        let header = string.range(of: "--- a/a")
+        XCTAssertNil(text.attribute(.backgroundColor, at: header.location, effectiveRange: nil), "a --- header is not a removed line")
+    }
+
+    func testSideBySideMarksChangedWordsOnBothSides() {
+        let rows = GitSideBySide.rows(from: "@@ -1 +1 @@\n-let x = price\n+let x = cost\n")
+        let sides = GitSideBySide.attributed(rows)
+        let left = sides.left.string as NSString
+        let right = sides.right.string as NSString
+        XCTAssertEqual(sides.left.attribute(.backgroundColor, at: left.range(of: "price").location, effectiveRange: nil) as? NSColor,
+                       Theme.diffRemovedWord)
+        XCTAssertEqual(sides.right.attribute(.backgroundColor, at: right.range(of: "cost").location, effectiveRange: nil) as? NSColor,
+                       Theme.diffAddedWord)
+    }
+
+    // MARK: Changes as an editor tab
+
+    private func makeController(opening dir: URL) throws -> MainWindowController {
+        let c = MainWindowController(bridge: CoreBridge())
+        c.showWindow(nil)
+        c.askSaveChoice = { _ in .discard }
+        try c.openWorkspace(at: dir)
+        return c
+    }
+
+    func testChangesOpenAsAnEditorTabAndTheSameChangesReuseIt() throws {
+        let dir = try makeRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try commitFile(dir, "a.txt", "one\n", "first")
+        try commitFile(dir, "a.txt", "two\n", "second")
+        let c = try makeController(opening: dir)
+        defer { c.window?.orderOut(nil) }
+        let log = try XCTUnwrap(c.workspace).gitLogGraph(limit: 5)
+        let before = c.tabs.count
+
+        c.openGitChanges(.commit(log[0].hash))
+        XCTAssertEqual(c.tabs.count, before + 1)
+        XCTAssertEqual(c.activeTab?.changesSource, .commit(log[0].hash))
+        XCTAssertFalse(c.activeTab?.isDocument ?? true)
+        let view = try XCTUnwrap(c.shownChangesView)
+        XCTAssertTrue(view.isDescendant(of: c.groupChrome), "shown in the editor area, not a separate window")
+        XCTAssertTrue(waitUntil { view.shownText.contains("+two") }, view.shownText)
+
+        c.openGitChanges(.commit(log[1].hash))
+        XCTAssertEqual(c.tabs.count, before + 2, "another commit gets its own tab")
+        XCTAssertFalse(view.isDescendant(of: c.groupChrome), "only the active tab's view is shown")
+
+        c.openGitChanges(.commit(log[0].hash))
+        XCTAssertEqual(c.tabs.count, before + 2, "the same commit shows its tab again")
+        XCTAssertTrue(c.shownChangesView === view)
+        XCTAssertEqual(view.mode, .unified)
+    }
+
+    func testClosingAChangesTabRemovesItsViewAndNeverPromptsToSave() throws {
+        let dir = try makeRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try commitFile(dir, "a.txt", "one\n", "first")
+        let c = try makeController(opening: dir)
+        defer { c.window?.orderOut(nil) }
+        let log = try XCTUnwrap(c.workspace).gitLogGraph(limit: 5)
+        var asked = false
+        c.askSaveChoice = { _ in asked = true; return .cancel }
+        c.openGitChanges(.commit(log[0].hash))
+        let index = try XCTUnwrap(c.activeIndex)
+        XCTAssertTrue(c.closeTab(at: index))
+        XCTAssertFalse(asked)
+        XCTAssertNil(c.shownChangesView)
+        XCTAssertFalse(c.tabs.contains { $0.changesSource != nil })
+    }
+
+    func testGraphDoubleClickAndCompareOpenTabs() throws {
+        let dir = try makeRepo()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try commitFile(dir, "a.txt", "one\n", "first")
+        try commitFile(dir, "a.txt", "two\n", "second")
+        let c = try makeController(opening: dir)
+        defer { c.window?.orderOut(nil) }
+        let log = try XCTUnwrap(c.workspace).gitLogGraph(limit: 5)
+        c.gitGraphPanel.workspace = c.workspace
+        c.gitGraphPanel.openCompare(from: log[1].hash, to: log[0].hash)
+        XCTAssertEqual(c.activeTab?.changesSource, .compare(from: log[1].hash, to: log[0].hash))
+        c.gitGraphPanel.openChanges(.workingTree)
+        XCTAssertEqual(c.activeTab?.changesSource, .workingTree)
+        XCTAssertEqual(c.activeTab?.title, "Uncommitted Changes")
+    }
+
+    func testChangesHeaderNamesAuthorDateAndFileCount() {
+        let detail = GitCommitDetailInfo(hash: "0123456789abcdef", parents: ["aaaaaaaa11112222"],
+                                         author: "Ann", email: "ann@example.com", timestamp: 0,
+                                         message: "subject\n\nbody")
+        let text = GitChangesView.headerText(detail: detail, fileCount: 2)
+        XCTAssertTrue(text.hasPrefix("subject\n\nbody"), text)
+        XCTAssertTrue(text.contains("Ann <ann@example.com>"))
+        XCTAssertTrue(text.contains("Parent: aaaaaaaa"))
+        XCTAssertTrue(text.hasSuffix("2 changed files"))
+        XCTAssertEqual(GitChangesView.headerText(detail: nil, fileCount: 0), "No changes")
     }
 
     // MARK: Toolbar filters
