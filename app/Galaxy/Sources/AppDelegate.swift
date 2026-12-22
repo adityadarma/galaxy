@@ -5,7 +5,7 @@ import os
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     private let bridge = CoreBridge()
     private let updater = AppUpdater()
-    private var windowControllers: [MainWindowController] = []
+    private(set) var windowControllers: [MainWindowController] = []
     private var preferencesController: PreferencesWindowController?
     /// A path handed to us before the window existed (`Galaxy <path>`).
     private var pendingURL: URL?
@@ -17,11 +17,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.first else { return }
-        if let windowController = activeWindowController {
-            windowController.open(urls: urls)
-        } else {
+        guard let windowController = activeWindowController else {
             pendingURL = url
+            return
         }
+        guard let folder = urls.first(where: Self.isFolder) else {
+            windowController.open(urls: urls)
+            return
+        }
+        // `galaxy .`: a folder that is already open is shown, any other folder
+        // gets its own window. Only a window without a project is reused.
+        let target: MainWindowController
+        if let existing = self.windowController(forWorkspaceAt: folder.path) {
+            target = existing
+        } else if windowController.workspace == nil {
+            target = windowController
+        } else {
+            let fromFullScreen = isActiveWindowFullScreen
+            target = makeWindowController()
+            target.showWindow(nil)
+            target.open(urls: urls)
+            reveal(target)
+            moveToRegularDesktop(target, fromFullScreen)
+            return
+        }
+        target.open(urls: urls)
+        reveal(target)
+    }
+
+    private static func isFolder(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+    }
+
+    /// Brings a window to the front, also when it is minimized.
+    private func reveal(_ controller: MainWindowController) {
+        controller.showWindow(nil)
+        if controller.window?.isMiniaturized == true { controller.window?.deminiaturize(nil) }
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -379,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return windowControllers.first { $0.window === keyWindow } ?? windowControllers.last
     }
 
-    private func makeWindowController(bridge suppliedBridge: CoreBridge? = nil) -> MainWindowController {
+    func makeWindowController(bridge suppliedBridge: CoreBridge? = nil) -> MainWindowController {
         let windowBridge: CoreBridge
         if let suppliedBridge {
             windowBridge = suppliedBridge
@@ -392,9 +425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             guard let self, let existing = self.windowController(forWorkspaceAt: url.path) else {
                 return false
             }
-            existing.showWindow(nil)
-            existing.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            self.reveal(existing)
             return true
         }
         controller.openTerminalInNewWindow = { [weak self] terminal, root in

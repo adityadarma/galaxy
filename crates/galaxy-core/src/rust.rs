@@ -4670,10 +4670,10 @@ fn toml_section_value(contents: &str, section: &str, key: &str) -> Option<String
     None
 }
 
-fn toml_inline_value(value: &str, key: &str) -> Option<String> {
+/// The `key = value` fields of an inline table. Commas inside a feature
+/// array belong to the array, not the table.
+fn toml_inline_fields(value: &str) -> Vec<&str> {
     let value = value.trim().trim_matches(&['{', '}'][..]);
-    // Commas inside a feature array belong to the array, not the table.
-    // A substring search also accepts compact `features=[...]` syntax.
     let mut depth = 0usize;
     let mut start = 0;
     let mut fields = Vec::new();
@@ -4689,27 +4689,31 @@ fn toml_inline_value(value: &str, key: &str) -> Option<String> {
         }
     }
     fields.push(&value[start..]);
-    fields.into_iter().find_map(|field| {
+    fields
+}
+
+fn toml_inline_value(value: &str, key: &str) -> Option<String> {
+    toml_inline_fields(value).into_iter().find_map(|field| {
         let (found, value) = field.split_once('=')?;
         (found.trim() == key).then(|| value.trim().trim_matches('"').to_owned())
     })
 }
 
+/// The strings of the array `key = [...]` in an inline table. The field name
+/// must match whole: `features` is not found inside `default-features`.
 fn toml_array_values_in_inline<'a>(value: &'a str, key: &str) -> Vec<&'a str> {
-    let Some(at) = value.find(key) else {
-        return Vec::new();
-    };
-    let rest = &value[at + key.len()..];
-    let Some(array) = rest.trim_start().strip_prefix('=') else {
-        return Vec::new();
-    };
-    let Some(array) = array.trim_start().strip_prefix('[') else {
-        return Vec::new();
-    };
-    let Some((array, _)) = array.split_once(']') else {
-        return Vec::new();
-    };
-    toml_strings(array)
+    toml_inline_fields(value)
+        .into_iter()
+        .find_map(|field| {
+            let (found, array) = field.split_once('=')?;
+            if found.trim() != key {
+                return None;
+            }
+            let array = array.trim_start().strip_prefix('[')?;
+            let (array, _) = array.split_once(']')?;
+            Some(toml_strings(array))
+        })
+        .unwrap_or_default()
 }
 
 fn toml_strings(source: &str) -> Vec<&str> {
@@ -13301,6 +13305,59 @@ impl Migrator {\n\
         let text = "mod absent;\nfn run() { missing(); }\n";
         assert!(engine.diagnostics_indexed(&stub, text).is_empty());
         assert!(!engine.diagnostics_indexed(&stub, "fn run( {").is_empty());
+    }
+
+    #[test]
+    fn inline_dependency_features_are_not_read_from_default_features() {
+        let table = r#"{path="../..", default-features=false, features=["a", "b"], optional=true}"#;
+        assert_eq!(toml_array_values_in_inline(table, "features"), ["a", "b"]);
+        assert_eq!(
+            toml_inline_value(table, "optional").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            toml_inline_value(table, "default-features").as_deref(),
+            Some("false")
+        );
+        assert_eq!(toml_inline_value(table, "path").as_deref(), Some("../.."));
+        assert!(
+            toml_array_values_in_inline(r#"{ default-features = false }"#, "features").is_empty()
+        );
+    }
+
+    #[test]
+    fn prelude_glob_sees_items_behind_features_the_dependency_enables() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        for folder in ["app/src", "lib/src", "inner/src"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        std::fs::write(
+            dir.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\nlib={path=\"../lib\", default-features=false, features=[\"http\"]}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lib/Cargo.toml"),
+            "[package]\nname = \"lib\"\n[dependencies]\ninner = { path = \"../inner\", optional = true }\n[features]\nhttp = [\"dep:inner\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("inner/Cargo.toml"),
+            "[package]\nname = \"inner\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("inner/src/lib.rs"), "pub struct Json<T>(pub T);\n").unwrap();
+        std::fs::write(
+            dir.join("lib/src/lib.rs"),
+            "#[cfg(feature = \"http\")]\npub use inner as http;\npub mod prelude {\n    #[cfg(feature = \"http\")]\n    pub use crate::http::Json;\n}\n",
+        )
+        .unwrap();
+        let text = "use lib::prelude::*;\nfn run() { let _ = Json(1); }\n";
+        std::fs::write(dir.join("app/src/lib.rs"), text).unwrap();
+        let engine = RustEngine::from_built(RustEngine::build(&dir.join("app")));
+        let problems = engine.diagnostics_indexed(&dir.join("app/src/lib.rs"), text);
+        assert!(problems.is_empty(), "{problems:?}");
     }
 
     #[test]

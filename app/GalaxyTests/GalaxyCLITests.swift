@@ -57,6 +57,34 @@ final class GalaxyCLITests: XCTestCase {
         XCTAssertEqual(item.isHidden, CommandLineTool.isInstalled())
     }
 
+    @MainActor
+    func testOpeningFoldersFromTheCommandLineUsesNewWindowsAndReusesOpenOnes() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("galaxy-open-\(UUID().uuidString)")
+        let first = root.appendingPathComponent("first")
+        let second = root.appendingPathComponent("second")
+        try files.createDirectory(at: first, withIntermediateDirectories: true)
+        try files.createDirectory(at: second, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+
+        let delegate = AppDelegate()
+        defer { delegate.windowControllers.forEach { $0.window?.orderOut(nil) } }
+        let empty = delegate.makeWindowController()
+
+        delegate.application(NSApp, open: [first])
+        XCTAssertEqual(delegate.windowControllers.count, 1, "a window without a project is reused")
+        XCTAssertEqual(empty.workspace?.root(), first.resolvingSymlinksInPath().path)
+
+        delegate.application(NSApp, open: [second])
+        XCTAssertEqual(delegate.windowControllers.count, 2, "another folder gets its own window")
+        XCTAssertEqual(empty.workspace?.root(), first.resolvingSymlinksInPath().path, "the open project is kept")
+        XCTAssertEqual(delegate.windowControllers.last?.workspace?.root(), second.resolvingSymlinksInPath().path)
+
+        delegate.application(NSApp, open: [first])
+        delegate.application(NSApp, open: [second])
+        XCTAssertEqual(delegate.windowControllers.count, 2, "an open folder is shown, not opened again")
+    }
+
     func testStatusSeparatesThisAppFromOtherBuildsAndFiles() throws {
         let files = FileManager.default
         let dir = files.temporaryDirectory.appendingPathComponent("galaxy-cli-\(UUID().uuidString)")
