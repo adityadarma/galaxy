@@ -160,6 +160,31 @@ final class DiskChangeTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("a.txt").path))
     }
 
+    func testClosingTheWindowWithADeletedFileWithoutTypedTextDoesNotAsk() throws {
+        let c = makeController()
+        defer { c.window?.orderOut(nil) }
+        try c.openFile(at: file("a.txt"))
+        try FileManager.default.removeItem(at: file("a.txt"))
+        c.checkOpenFiles()
+        var asked = 0
+        c.askSaveChoice = { _ in asked += 1; return .cancel }
+        XCTAssertTrue(c.confirmDiscardChanges())
+        XCTAssertEqual(asked, 0)
+    }
+
+    func testClosingTheWindowWithADeletedFileWithTypedTextStillAsks() throws {
+        let c = makeController()
+        defer { c.window?.orderOut(nil) }
+        try c.openFile(at: file("a.txt"))
+        type(c, "x")
+        try FileManager.default.removeItem(at: file("a.txt"))
+        c.checkOpenFiles()
+        var asked = 0
+        c.askSaveChoice = { _ in asked += 1; return .cancel }
+        XCTAssertFalse(c.confirmDiscardChanges())
+        XCTAssertEqual(asked, 1)
+    }
+
     func testClosingADeletedFileWithTypedTextStillAsks() throws {
         let c = makeController()
         defer { c.window?.orderOut(nil) }

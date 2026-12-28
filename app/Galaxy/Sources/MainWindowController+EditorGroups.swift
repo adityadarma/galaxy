@@ -415,7 +415,7 @@ extension MainWindowController {
         editorView.flushPendingUpdates()
         var asked: [DocumentHandle] = []
         for group in groups {
-            for tab in group.tabs where tab.isDocument && tab.doc.isModified() {
+            for tab in group.tabs where tab.isDocument && needsSavePrompt(tab) {
                 if asked.contains(where: { $0 === tab.doc }) { continue }
                 asked.append(tab.doc)
                 focusTab(tab)

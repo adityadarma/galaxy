@@ -714,6 +714,17 @@ final class EditorViewTests: XCTestCase {
         XCTAssertEqual(markers[38], .modified)
     }
 
+    func testRulerMergesConsecutiveGitLinesOfOneKind() {
+        let runs = OverviewRulerView.runs(of: [
+            (line: 2, kind: .added), (line: 3, kind: .added), (line: 4, kind: .added),
+            (line: 5, kind: .modified), (line: 9, kind: .added),
+        ])
+
+        XCTAssertEqual(runs.map(\.first), [2, 5, 9])
+        XCTAssertEqual(runs.map(\.last), [4, 5, 9])
+        XCTAssertEqual(runs.map(\.kind), [.added, .modified, .added])
+    }
+
     func testRulerSplitsGitAndProblemLanes() {
         let lanes = OverviewRulerView.lanes(in: NSRect(x: 0, y: 0, width: 14, height: 100))
 

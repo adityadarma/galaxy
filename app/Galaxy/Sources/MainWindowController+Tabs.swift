@@ -158,9 +158,7 @@ extension MainWindowController {
         editorView.flushPendingUpdates()
         // A document that another tab still shows is not closed: no prompt.
         let shared = isDocumentShared(tabs[index])
-        // A file deleted on disk with no edits of its own closes quietly.
-        let onlyDeleted = tabs[index].isDeletedOnDisk && !tabs[index].doc.hasUnsavedText()
-        if tabs[index].doc.isModified(), !shared, !onlyDeleted {
+        if needsSavePrompt(tabs[index]), !shared {
             if activeIndex != index { selectTab(index) }
             guard confirmDiscardActive() else { return false }
         }

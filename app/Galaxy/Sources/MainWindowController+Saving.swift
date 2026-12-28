@@ -176,8 +176,15 @@ extension MainWindowController {
     /// Asks about the active tab only.
     func confirmDiscardActiveTab() -> Bool { confirmDiscardActive() }
 
+    /// Whether closing `tab` can lose something. A file only deleted on disk,
+    /// with no typed text, has nothing to lose, so it closes without asking.
+    func needsSavePrompt(_ tab: EditorTab) -> Bool {
+        tab.doc.isModified() && !(tab.isDeletedOnDisk && !tab.doc.hasUnsavedText())
+    }
+
     func confirmDiscardActive() -> Bool {
         guard let doc = editorView.document, doc.isModified() else { return true }
+        if let tab = activeTab, tab.doc === doc, !needsSavePrompt(tab) { return true }
         switch askSaveChoice(documentName) {
         case .save: return save()
         case .discard: return true

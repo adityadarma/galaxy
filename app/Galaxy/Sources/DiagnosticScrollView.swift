@@ -144,6 +144,23 @@ final class OverviewRulerView: NSView {
                 NSRect(x: bounds.minX + half, y: bounds.minY, width: bounds.width - half, height: bounds.height))
     }
 
+    /// Consecutive lines of one kind, so a block draws as one bar instead of
+    /// separate ticks that leave gaps when rows are more than 2 points apart.
+    /// `markers` must be sorted by line.
+    static func runs(
+        of markers: [(line: UInt64, kind: GitLineChangeKind)]
+    ) -> [(first: UInt64, last: UInt64, kind: GitLineChangeKind)] {
+        var out: [(first: UInt64, last: UInt64, kind: GitLineChangeKind)] = []
+        for marker in markers {
+            if let last = out.last, last.kind == marker.kind, last.last + 1 == marker.line {
+                out[out.count - 1].last = marker.line
+            } else {
+                out.append((marker.line, marker.line, marker.kind))
+            }
+        }
+        return out
+    }
+
     static func color(for kind: GitLineChangeKind) -> NSColor {
         Theme.gitChange(kind)
     }
@@ -206,9 +223,11 @@ final class OverviewRulerView: NSView {
         Theme.editorBackground.resolved(for: effectiveAppearance).setFill()
         bounds.fill()
         let lanes = Self.lanes(in: bounds)
-        for marker in gitMarkers {
-            Self.color(for: marker.kind).setFill()
-            NSRect(x: lanes.git.minX, y: tickY(line: marker.line), width: lanes.git.width, height: 2).fill()
+        for run in Self.runs(of: gitMarkers) {
+            let top = floor(tickY(line: run.first))
+            let bottom = max(ceil(tickY(line: run.last)) + 2, top + 2)
+            Self.color(for: run.kind).setFill()
+            NSRect(x: lanes.git.minX, y: top, width: lanes.git.width, height: bottom - top).fill()
         }
         for marker in markers {
             Theme.diagnostic(marker.severity).setFill()
