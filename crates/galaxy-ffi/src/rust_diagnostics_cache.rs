@@ -7,9 +7,9 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use galaxy_core::lang::Problem;
+use galaxy_core::lang::{Problem, Severity};
 
-const SCHEMA: u32 = 4;
+const SCHEMA: u32 = 5;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct CachedProblem {
@@ -17,7 +17,20 @@ pub(super) struct CachedProblem {
     pub start_column: u32,
     pub end_line: u32,
     pub end_column: u32,
+    /// 0 error, 1 warning, 2 hint.
+    pub severity: u8,
     pub message: String,
+    pub unnecessary: bool,
+}
+
+impl CachedProblem {
+    pub fn severity(&self) -> Severity {
+        match self.severity {
+            1 => Severity::Warning,
+            2 => Severity::Hint,
+            _ => Severity::Error,
+        }
+    }
 }
 
 impl From<Problem> for CachedProblem {
@@ -27,7 +40,13 @@ impl From<Problem> for CachedProblem {
             start_column: problem.start_column,
             end_line: problem.end_line,
             end_column: problem.end_column,
+            severity: match problem.severity {
+                Severity::Error => 0,
+                Severity::Warning => 1,
+                Severity::Hint => 2,
+            },
             message: problem.message,
+            unnecessary: problem.unnecessary,
         }
     }
 }

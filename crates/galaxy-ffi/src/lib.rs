@@ -2525,11 +2525,21 @@ impl Core {
                         end_line: u64::from(problem.end_line),
                         end_character: u64::from(problem.end_column),
                     },
-                    severity: galaxy_core::analysis::DiagnosticSeverity::Error,
+                    severity: match problem.severity {
+                        galaxy_core::lang::Severity::Error => {
+                            galaxy_core::analysis::DiagnosticSeverity::Error
+                        }
+                        galaxy_core::lang::Severity::Warning => {
+                            galaxy_core::analysis::DiagnosticSeverity::Warning
+                        }
+                        galaxy_core::lang::Severity::Hint => {
+                            galaxy_core::analysis::DiagnosticSeverity::Hint
+                        }
+                    },
                     message: problem.message,
                     source: Some("galaxy".into()),
                     code: None,
-                    unnecessary: false,
+                    unnecessary: problem.unnecessary,
                 })
                 .collect();
             analysis.set_diagnostics(uri, diagnostics);
@@ -5089,11 +5099,15 @@ fn publish_workspace_rust_diagnostics(
                                 end_line: u64::from(problem.end_line),
                                 end_character: u64::from(problem.end_column),
                             },
-                            severity: DiagnosticSeverity::Error,
+                            severity: match problem.severity() {
+                                galaxy_core::lang::Severity::Error => DiagnosticSeverity::Error,
+                                galaxy_core::lang::Severity::Warning => DiagnosticSeverity::Warning,
+                                galaxy_core::lang::Severity::Hint => DiagnosticSeverity::Hint,
+                            },
                             message: problem.message,
                             source: Some("galaxy".into()),
                             code: None,
-                            unnecessary: false,
+                            unnecessary: problem.unnecessary,
                         })
                         .collect();
                     let entry = rust_diagnostics_cache::CachedFile {

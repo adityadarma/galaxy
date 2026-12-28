@@ -1783,7 +1783,98 @@ impl RustEngine {
         );
         errors.sort_by_key(|problem| (problem.start_line, problem.start_column));
         errors.truncate(MAX_PROBLEMS);
+        errors.extend(self.unused_import_problems(path, text, &tree));
+        errors.sort_by_key(|problem| (problem.start_line, problem.start_column));
         errors
+    }
+
+    /// Imports whose name never appears outside `use` declarations. They are
+    /// hints marked `unnecessary`, so the editor fades them instead of
+    /// underlining. A trait counts as used when one of its method names
+    /// appears, and anything that might be a trait but cannot be resolved is
+    /// left alone.
+    fn unused_import_problems(&self, path: &Path, text: &str, tree: &Tree) -> Vec<Problem> {
+        let root = tree.root_node();
+        if root.has_error() {
+            return Vec::new();
+        }
+        let used = used_names(root, text);
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.kind() != "use_declaration" {
+                let mut cursor = node.walk();
+                stack.extend(node.named_children(&mut cursor));
+                continue;
+            }
+            if use_declaration_is_exempt(node, text) {
+                continue;
+            }
+            let Some(argument) = node.child_by_field_name("argument") else {
+                continue;
+            };
+            let mut scan = UseScan::default();
+            scan_use_tree(argument, text, &[], &mut scan);
+            let unused: Vec<&UseLeaf> = scan
+                .leaves
+                .iter()
+                .filter(|leaf| {
+                    !used.contains(&leaf.local) && self.import_is_unused(path, leaf, &used)
+                })
+                .collect();
+            if unused.is_empty() {
+                continue;
+            }
+            let whole = !scan.skipped
+                && unused.len() == scan.leaves.len()
+                && node.start_position().row == node.end_position().row;
+            let spans: Vec<(tree_sitter::Range, &str)> = if whole {
+                vec![(node.range(), unused[0].local.as_str())]
+            } else {
+                unused
+                    .iter()
+                    .map(|leaf| (leaf.range, leaf.local.as_str()))
+                    .collect()
+            };
+            for (range, name) in spans {
+                if range.start_point.row != range.end_point.row {
+                    continue;
+                }
+                out.push(Problem {
+                    start_line: range.start_point.row as u32,
+                    start_column: utf16_column(text, range.start_byte),
+                    end_line: range.end_point.row as u32,
+                    end_column: utf16_column(text, range.end_byte),
+                    severity: Severity::Hint,
+                    message: format!("Unused import `{name}`"),
+                    unnecessary: true,
+                });
+            }
+            if out.len() >= MAX_PROBLEMS {
+                break;
+            }
+        }
+        out.truncate(MAX_PROBLEMS);
+        out
+    }
+
+    fn import_is_unused(&self, path: &Path, leaf: &UseLeaf, used: &HashSet<String>) -> bool {
+        let resolved = self.resolve_path(path, &leaf.target);
+        if resolved.is_empty() {
+            return !may_be_unresolved_trait(&leaf.target);
+        }
+        let mut traits = resolved
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::Interface | ItemKind::Trait))
+            .peekable();
+        if traits.peek().is_none() {
+            return true;
+        }
+        // Importing a trait only matters for calling its methods.
+        traits.all(|item| {
+            trait_method_names(item)
+                .is_some_and(|methods| !methods.iter().any(|m| used.contains(m)))
+        })
     }
 
     pub fn actions(&mut self, path: &Path, text: &str, line: u32, _column: u32) -> Vec<Action> {
@@ -6641,6 +6732,213 @@ fn collect_pattern_bindings(
     for child in node.named_children(&mut cursor) {
         collect_pattern_bindings(path, text, child, depth, out);
     }
+}
+
+struct UseLeaf {
+    local: String,
+    target: Vec<String>,
+    range: tree_sitter::Range,
+}
+
+#[derive(Default)]
+struct UseScan {
+    leaves: Vec<UseLeaf>,
+    /// A glob, `as _` or unrecognized form: the declaration is never faded whole.
+    skipped: bool,
+}
+
+fn use_path_segments(text: &str) -> Vec<String> {
+    text.split("::")
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn scan_use_tree(node: Node<'_>, text: &str, prefix: &[String], scan: &mut UseScan) {
+    let source = |node: Node<'_>| node.utf8_text(text.as_bytes()).unwrap_or("");
+    match node.kind() {
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                scan_use_tree(child, text, prefix, scan);
+            }
+        }
+        "scoped_use_list" => {
+            let mut next = prefix.to_vec();
+            if let Some(path) = node.child_by_field_name("path") {
+                next.extend(use_path_segments(source(path)));
+            }
+            if let Some(list) = node.child_by_field_name("list") {
+                scan_use_tree(list, text, &next, scan);
+            }
+        }
+        "use_as_clause" => {
+            let alias = node
+                .child_by_field_name("alias")
+                .map(source)
+                .unwrap_or("")
+                .trim();
+            let mut target = prefix.to_vec();
+            if let Some(path) = node.child_by_field_name("path") {
+                target.extend(use_path_segments(source(path)));
+            }
+            if alias.is_empty() || alias == "_" || !is_ident_text(alias) || target.is_empty() {
+                scan.skipped = true;
+                return;
+            }
+            scan.leaves.push(UseLeaf {
+                local: alias.to_owned(),
+                target,
+                range: node.range(),
+            });
+        }
+        "scoped_identifier" | "identifier" | "self" => {
+            let mut target = prefix.to_vec();
+            if node.kind() != "self" {
+                target.extend(use_path_segments(source(node)));
+            }
+            if target.len() > 1 && target.last().is_some_and(|segment| segment == "self") {
+                target.pop();
+            }
+            let local = target.last().cloned().unwrap_or_default();
+            if !is_ident_text(&local) || matches!(local.as_str(), "crate" | "super" | "self") {
+                scan.skipped = true;
+                return;
+            }
+            scan.leaves.push(UseLeaf {
+                local,
+                target,
+                range: node.range(),
+            });
+        }
+        _ => scan.skipped = true,
+    }
+}
+
+/// `pub use` re-exports and attributed imports (`#[cfg(..)]`, `#[allow(..)]`)
+/// are never judged.
+fn use_declaration_is_exempt(node: Node<'_>, _text: &str) -> bool {
+    let mut cursor = node.walk();
+    if node
+        .children(&mut cursor)
+        .any(|child| child.kind() == "visibility_modifier")
+    {
+        return true;
+    }
+    node.prev_named_sibling()
+        .is_some_and(|sibling| sibling.kind() == "attribute_item")
+}
+
+/// Method names declared by the trait `item`, or `None` when its source
+/// cannot be read, in which case the import counts as used.
+fn trait_method_names(item: &Declaration) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(&item.path).ok()?;
+    let tree = parse_tree(&text)?;
+    let mut traits = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "trait_item"
+            && node
+                .child_by_field_name("name")
+                .and_then(|name| name.utf8_text(text.as_bytes()).ok())
+                == Some(item.name.as_str())
+        {
+            traits.push(node);
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    let node = traits
+        .iter()
+        .copied()
+        .find(|node| node.start_position().row as u32 == item.line)
+        .or_else(|| traits.first().copied())?;
+    let body = node.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    Some(
+        body.named_children(&mut cursor)
+            .filter(|child| matches!(child.kind(), "function_item" | "function_signature_item"))
+            .filter_map(|child| child.child_by_field_name("name"))
+            .filter_map(|name| name.utf8_text(text.as_bytes()).ok())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Names that appear in the file outside `use` declarations, including
+/// method and field names, so a trait counts as used by its method calls.
+fn used_names(root: Node<'_>, text: &str) -> HashSet<String> {
+    let mut used = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "use_declaration" {
+            continue;
+        }
+        if node.child_count() == 0 {
+            if node.kind().ends_with("identifier")
+                && let Ok(name) = node.utf8_text(text.as_bytes())
+            {
+                used.insert(name.to_owned());
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    used
+}
+
+/// Std traits and extension traits are used through method calls that the
+/// file text does not tie to the import, so an unresolved one is never judged.
+fn may_be_unresolved_trait(target: &[String]) -> bool {
+    let Some(name) = target.last() else {
+        return true;
+    };
+    if !matches!(
+        target.first().map(String::as_str),
+        Some("std" | "core" | "alloc")
+    ) {
+        return true;
+    }
+    name.ends_with("Ext")
+        || matches!(
+            name.as_str(),
+            "Read"
+                | "Write"
+                | "BufRead"
+                | "Seek"
+                | "FromStr"
+                | "Hash"
+                | "Hasher"
+                | "Borrow"
+                | "BorrowMut"
+                | "Deref"
+                | "DerefMut"
+                | "Iterator"
+                | "DoubleEndedIterator"
+                | "ExactSizeIterator"
+                | "Extend"
+                | "FromIterator"
+                | "IntoIterator"
+                | "TryFrom"
+                | "TryInto"
+                | "AsRef"
+                | "AsMut"
+                | "Any"
+                | "Error"
+                | "ToString"
+                | "ToOwned"
+                | "Future"
+                | "Stream"
+                | "Pattern"
+                | "BuildHasher"
+                | "CommandExt"
+                | "OsStrExt"
+                | "OsStringExt"
+                | "PermissionsExt"
+                | "FileExt"
+        )
 }
 
 fn collect_errors(node: Node<'_>, text: &str, out: &mut Vec<Problem>) {
@@ -13713,6 +14011,43 @@ impl Migrator {\n\
         );
         let actions = engine.actions(path, source, 0, 0);
         assert_eq!(actions[0].title, "Remove unused import `Coffee`");
+    }
+
+    fn unused_import_hints(source: &str) -> Vec<(u32, u32, u32, String)> {
+        let path = Path::new("/tmp/lib.rs");
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        engine
+            .diagnostics(path, source)
+            .into_iter()
+            .filter(|problem| problem.unnecessary)
+            .inspect(|problem| assert_eq!(problem.severity, Severity::Hint))
+            .map(|p| (p.start_line, p.start_column, p.end_column, p.message))
+            .collect()
+    }
+
+    #[test]
+    fn fades_unused_std_import_and_keeps_used_ones() {
+        let source = "use std::collections::HashMap;\nuse std::collections::HashSet;\nfn main() { let _a: HashSet<u8> = HashSet::new(); }\n";
+        assert_eq!(
+            unused_import_hints(source),
+            vec![(0, 0, 30, "Unused import `HashMap`".to_string())]
+        );
+    }
+
+    #[test]
+    fn fades_only_the_unused_names_of_a_grouped_import() {
+        let source = "use std::collections::{HashMap, HashSet};\nfn main() { let _a: HashSet<u8> = HashSet::new(); }\n";
+        assert_eq!(
+            unused_import_hints(source),
+            vec![(0, 23, 30, "Unused import `HashMap`".to_string())]
+        );
+    }
+
+    #[test]
+    fn never_fades_traits_that_cannot_be_resolved_or_reexports() {
+        let source = "use std::io::Write;\nuse nakara::http::IntoResponse;\npub use std::collections::HashMap;\n#[cfg(test)]\nuse std::collections::HashSet;\nuse std::fmt::*;\nfn main() {}\n";
+        assert_eq!(unused_import_hints(source), vec![]);
     }
 
     #[test]
