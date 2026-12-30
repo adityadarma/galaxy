@@ -2443,6 +2443,13 @@ impl RustEngine {
                 .map_or_else(StdTy::unknown, |inner| {
                     self.std_receiver_ty(path, text, inner, depth + 1)
                 }),
+            // An `async fn` is written with its output type, so `.await`
+            // leaves the type of the call unchanged.
+            "await_expression" => receiver
+                .named_child(0)
+                .map_or_else(StdTy::unknown, |inner| {
+                    self.std_receiver_ty(path, text, inner, depth + 1)
+                }),
             "macro_invocation" => match receiver
                 .child_by_field_name("macro")
                 .and_then(|name| name.utf8_text(text.as_bytes()).ok())
@@ -2455,7 +2462,14 @@ impl RustEngine {
                 .named_child(0)
                 .map(|inner| self.std_receiver_ty(path, text, inner, depth + 1))
                 .filter(|inner| matches!(inner.kind, StdReceiver::Option | StdReceiver::Result))
-                .and_then(|inner| inner.item)
+                .and_then(|inner| {
+                    inner
+                        .written
+                        .as_deref()
+                        .and_then(generic_argument)
+                        .filter(|argument| argument != "_")
+                        .or(inner.item)
+                })
                 .map_or_else(StdTy::unknown, |item| std_ty_from_type(&item)),
             "if_expression" => self.std_if_ty(path, text, receiver, depth),
             "identifier" => self.std_identifier_ty(path, text, receiver, depth),
@@ -2634,8 +2648,13 @@ impl RustEngine {
                 if receiver.kind == StdReceiver::Unknown {
                     // A method of a project type answers with its written
                     // return type.
+                    // An `async fn` answers with its written output type only
+                    // once awaited; before that the call is a future.
+                    let awaited = call
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "await_expression");
                     return self
-                        .project_method_ty(path, text, function, &receiver)
+                        .project_method_ty(path, text, function, &receiver, awaited)
                         .unwrap_or_else(|| project_result(self));
                 }
                 function
@@ -2686,6 +2705,7 @@ impl RustEngine {
         text: &str,
         function: Node<'_>,
         receiver: &StdTy,
+        awaited: bool,
     ) -> Option<StdTy> {
         let owner = receiver.item.as_deref()?;
         let method = function
@@ -2708,6 +2728,7 @@ impl RustEngine {
             declaration.column,
             owner,
             receiver.written.as_deref(),
+            awaited,
         )?;
         Some(std_ty_from_type(&written))
     }
@@ -5861,8 +5882,31 @@ fn parse_declarations(
     out
 }
 
-/// A named `macro_rules!` declaration. Macro exports live at crate root, even
-/// when written in a module, which is sufficient for definition navigation.
+/// Whether `#[macro_export]` is among the attributes of `node`. Doc comments
+/// between the attributes and the macro do not break the search.
+fn has_macro_export(node: Node<'_>, text: &str) -> bool {
+    let mut previous = node.prev_named_sibling();
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "attribute_item" => {
+                if sibling
+                    .utf8_text(text.as_bytes())
+                    .is_ok_and(|attribute| attribute.contains("macro_export"))
+                {
+                    return true;
+                }
+            }
+            kind if kind.ends_with("comment") => {}
+            _ => return false,
+        }
+        previous = sibling.prev_named_sibling();
+    }
+    false
+}
+
+/// A named `macro_rules!` declaration. A `#[macro_export]` macro lives at the
+/// crate root even when written in a module, so `serde_json::json` names the
+/// macro written in `serde_json::macros`.
 fn collect_macro_rules(
     path: &Path,
     text: &str,
@@ -5881,10 +5925,15 @@ fn collect_macro_rules(
                 .and_then(|name| name.utf8_text(text.as_bytes()).ok())
         {
             let point = node.start_position();
+            let module = if has_macro_export(node, text) {
+                Vec::new()
+            } else {
+                module.to_vec()
+            };
             out.push(Declaration {
                 name: name.to_owned(),
                 crate_name: crate_name.to_owned(),
-                module: module.to_vec(),
+                module,
                 visibility: Visibility::Public,
                 kind: ItemKind::Function,
                 path: path.to_path_buf(),
@@ -7731,6 +7780,10 @@ fn element_type(ty: &str) -> Option<String> {
         });
         match wrapped {
             Some(next) => inner = next,
+            // A tuple keeps its full text so `let (_, x) = ..?` can pick an element.
+            None if trimmed.starts_with('(') && trimmed.len() > 2 => {
+                return Some(trimmed.to_owned());
+            }
             None => return named_type(trimmed),
         }
     }
@@ -7740,17 +7793,23 @@ fn element_type(ty: &str) -> Option<String> {
 fn generic_argument(ty: &str) -> Option<String> {
     let open = ty.find('<')?;
     let mut depth = 0usize;
+    // Commas inside a tuple or array type (`Result<(A, B), E>`) do not end the argument.
+    let mut nested = 0usize;
     let mut start = open + 1;
     for (offset, character) in ty.char_indices().skip_while(|(offset, _)| *offset < open) {
         match character {
             '<' => depth += 1,
+            '(' | '[' => nested += 1,
+            ')' | ']' => nested = nested.saturating_sub(1),
             '>' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(ty[start..offset].trim().to_owned());
                 }
             }
-            ',' if depth == 1 => return Some(ty[start..offset].trim().to_owned()),
+            ',' if depth == 1 && nested == 0 => {
+                return Some(ty[start..offset].trim().to_owned());
+            }
             _ => {}
         }
         if depth == 1 && character == '<' {
@@ -8063,8 +8122,16 @@ fn std_ty_from_type(ty: &str) -> StdTy {
         "str" => StdTy::of(StdReceiver::Str),
         "String" => StdTy::of(StdReceiver::String),
         "Vec" => StdTy::with_item(StdReceiver::Vec, item()),
-        "Option" => StdTy::with_item(StdReceiver::Option, item()),
-        "Result" => StdTy::with_item(StdReceiver::Result, item()),
+        // The written type is kept so `?` can hand on the generic arguments
+        // (`Result<Auth<User>, E>` gives `Auth<User>`, not just `Auth`).
+        "Option" => StdTy {
+            written: Some(ty.to_owned()),
+            ..StdTy::with_item(StdReceiver::Option, item())
+        },
+        "Result" => StdTy {
+            written: Some(ty.to_owned()),
+            ..StdTy::with_item(StdReceiver::Result, item())
+        },
         "Iterator" | "DoubleEndedIterator" | "ExactSizeIterator" => {
             StdTy::of(StdReceiver::Iterator)
         }
@@ -8174,6 +8241,7 @@ fn member_return_written(
     column: u32,
     owner: &str,
     owner_written: Option<&str>,
+    allow_async: bool,
 ) -> Option<String> {
     let tree = parse_tree(text)?;
     let byte = cursor_byte(text, line, column);
@@ -8188,7 +8256,7 @@ fn member_return_written(
                 .utf8_text(text.as_bytes())
                 .is_ok_and(|m| m.contains("async"))
     });
-    if asynchronous {
+    if asynchronous && !allow_async {
         return None;
     }
     let written = function
@@ -8270,9 +8338,13 @@ fn local_tuple_let_declaration<'tree>(
             && found.is_none_or(|(previous, _)| previous.start_byte() < node.start_byte())
         {
             let mut cursor = pattern.walk();
+            // `_` is an anonymous node in this grammar, yet it holds a position.
             let index = pattern
-                .named_children(&mut cursor)
-                .filter(|element| !element.kind().ends_with("comment"))
+                .children(&mut cursor)
+                .filter(|element| {
+                    !matches!(element.kind(), "(" | ")" | ",")
+                        && !element.kind().ends_with("comment")
+                })
                 .position(|element| {
                     element.utf8_text(text.as_bytes()).is_ok_and(|written| {
                         written.strip_prefix("mut ").unwrap_or(written).trim() == name
@@ -14218,6 +14290,48 @@ fn cached_package(dependency: &CargoDependency, locked: &[LockedPackage]) -> Opt
             assert_eq!(targets.len(), 1, "{name}: {targets:?}");
             assert!(targets[0].path.ends_with(file), "{name}: {targets:?}");
         }
+    }
+
+    #[test]
+    fn definition_follows_awaited_async_result_through_tuple_destructuring() {
+        if rust_source_file("core/src/option.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/awaited.rs");
+        let source = "pub struct Ticket;\npub struct TokenResponse;\n\
+impl Ticket {\n    pub fn token_response(&self) -> Option<TokenResponse> { None }\n}\n\
+pub struct Auth<U>(U);\n\
+impl<U> Auth<U> {\n    pub fn use_guard(&self, name: &str) -> Result<Self, String> { todo!() }\n\
+    pub async fn attempt(&self) -> Result<(u8, Ticket), String> { todo!() }\n}\n\
+async fn login(auth: &Auth<u8>) -> Result<TokenResponse, String> {\n\
+    let (_, ticket) = auth\n        .use_guard(\"api\")?\n        .attempt()\n        .await?;\n\
+    ticket\n        .token_response()\n        .ok_or_else(|| String::new())\n}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        let offset = source.rfind(".ok_or_else(").unwrap() + 1;
+        let before = &source[..offset];
+        let line = before.bytes().filter(|byte| *byte == b'\n').count() as u32;
+        let column = before.rsplit('\n').next().unwrap_or("").len() as u32 + 1;
+        let targets = engine.definition(path, source, line, column);
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert!(
+            targets[0].path.ends_with("core/src/option.rs"),
+            "{targets:?}"
+        );
+    }
+
+    #[test]
+    fn an_async_method_is_not_typed_until_it_is_awaited() {
+        let path = Path::new("/tmp/pending.rs");
+        let source = "pub struct Auth;\nimpl Auth {\n    pub async fn attempt(&self) -> Option<u8> { None }\n}\n\
+fn f(auth: &Auth) {\n    auth.attempt().is_some();\n}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        let offset = source.rfind(".is_some(").unwrap() + 1;
+        let before = &source[..offset];
+        let line = before.bytes().filter(|byte| *byte == b'\n').count() as u32;
+        let column = before.rsplit('\n').next().unwrap_or("").len() as u32 + 1;
+        assert!(engine.definition(path, source, line, column).is_empty());
     }
 
     #[test]

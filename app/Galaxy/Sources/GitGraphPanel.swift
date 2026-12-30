@@ -7,10 +7,28 @@ struct GitTagDialogResult {
     let pushToOrigin: Bool
 }
 
+/// A field inside an alert's accessory view. It takes focus with the caret at
+/// the end of the text and in a colour that shows on the dark panel, instead
+/// of the shared field editor's default.
+private final class CaretTextField: NSTextField {
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            // The field editor selects all text after this returns.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let editor = self.currentEditor() as? NSTextView else { return }
+                editor.insertionPointColor = .labelColor
+                editor.selectedRange = NSRange(location: self.stringValue.utf16.count, length: 0)
+            }
+        }
+        return accepted
+    }
+}
+
 private final class GitTagDialogView: NSView {
-    let nameField = NSTextField()
+    let nameField = CaretTextField()
     let typePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    let messageField = NSTextField()
+    let messageField = CaretTextField()
     let pushCheckbox = NSButton(checkboxWithTitle: "Push to origin", target: nil, action: nil)
 
     static let fieldWidth: CGFloat = 300
