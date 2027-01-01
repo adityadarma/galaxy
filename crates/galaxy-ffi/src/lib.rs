@@ -497,6 +497,8 @@ pub struct Core {
     rust_checked: Arc<Mutex<HashMap<String, u64>>>,
     /// Per open Dart file: buffer revision last checked for diagnostics.
     dart_checked: Mutex<HashMap<String, u64>>,
+    /// Per open JSON file: buffer revision last checked for repeated keys.
+    json_checked: Mutex<HashMap<String, u64>>,
     /// Parsed disk documents and successful module resolutions used by TypeScript navigation.
     typescript_navigation: Arc<Mutex<TypeScriptNavigationCache>>,
     /// Parsed direct exports from visible workspace TypeScript sources.
@@ -525,6 +527,7 @@ impl Default for Core {
             typescript_checked_exports: Mutex::new(0),
             rust_checked: Arc::new(Mutex::new(HashMap::new())),
             dart_checked: Mutex::new(HashMap::new()),
+            json_checked: Mutex::new(HashMap::new()),
             typescript_navigation: Arc::new(Mutex::new(TypeScriptNavigationCache::default())),
             typescript_workspace_exports: Arc::new(Mutex::new(
                 TypeScriptWorkspaceExports::default(),
@@ -1063,6 +1066,7 @@ impl Core {
             || is_go_path(path)
             || is_rust_path(path)
             || is_dart_path(path)
+            || is_json_path(path)
             || is_typescript_path(path)
             || is_component_path(path))
         {
@@ -1103,6 +1107,10 @@ impl Core {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&uri);
+                self.json_checked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&uri);
             }
             open.iter()
                 .filter_map(|(uri, weak)| Some((uri.clone(), weak.upgrade()?)))
@@ -1111,6 +1119,7 @@ impl Core {
         self.check_php(&mut analysis, &documents);
         self.check_rust(&mut analysis, &documents);
         self.check_dart(&mut analysis, &documents);
+        self.check_json(&mut analysis, &documents);
         self.check_typescript(&mut analysis, &documents);
         for (uri, document) in &documents {
             let diagnostics = analysis
@@ -2875,6 +2884,54 @@ impl Core {
         }
     }
 
+    fn check_json(
+        &self,
+        analysis: &mut BuiltinStore,
+        documents: &HashMap<String, Arc<DocumentHandle>>,
+    ) {
+        // Runs on the main thread from `poll_analysis`; skip files whose parse
+        // would stall the UI (lockfiles, data dumps).
+        const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+        let mut checked = self.json_checked.lock().unwrap_or_else(|e| e.into_inner());
+        for (uri, document) in documents {
+            let path = document.path();
+            if !is_json_path(Path::new(&path)) {
+                continue;
+            }
+            let (revision, text) = {
+                let state = document.lock();
+                (state.editor.doc.revision(), state.editor.doc.text())
+            };
+            if checked.get(uri) == Some(&revision) {
+                continue;
+            }
+            checked.insert(uri.clone(), revision);
+            let problems = if text.len() > MAX_JSON_BYTES {
+                Vec::new()
+            } else {
+                galaxy_core::json_diagnostics::diagnostics(&text)
+            };
+            let diagnostics = problems
+                .into_iter()
+                .map(|problem| galaxy_core::analysis::Diagnostic {
+                    uri: uri.clone(),
+                    range: LspRange {
+                        start_line: u64::from(problem.start_line),
+                        start_character: u64::from(problem.start_column),
+                        end_line: u64::from(problem.end_line),
+                        end_character: u64::from(problem.end_column),
+                    },
+                    severity: galaxy_core::analysis::DiagnosticSeverity::Error,
+                    message: problem.message,
+                    source: Some("galaxy".into()),
+                    code: None,
+                    unnecessary: false,
+                })
+                .collect();
+            analysis.set_diagnostics(uri, diagnostics);
+        }
+    }
+
     fn check_typescript(
         &self,
         analysis: &mut BuiltinStore,
@@ -4524,6 +4581,11 @@ fn is_go_path(path: &Path) -> bool {
 fn is_dart_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dart"))
+}
+
+fn is_json_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonc"))
 }
 
 fn is_rust_path(path: &Path) -> bool {

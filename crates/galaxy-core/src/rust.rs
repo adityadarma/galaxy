@@ -1592,6 +1592,11 @@ impl RustEngine {
                 .next()
                 .unwrap_or("")
         });
+        if matches!(qualifier, None | Some("std" | "core" | "alloc"))
+            && let Some(declaration) = std_macro_declaration(text, word_start, name)
+        {
+            return Some(declaration);
+        }
         match name {
             "Self" if qualifier.is_none() => self.self_type_declaration(path, text, at),
             "Some" | "None" if matches!(qualifier, None | Some("Option")) => {
@@ -1726,8 +1731,18 @@ impl RustEngine {
                 .next()
                 .or_else(|| self.implicit_declaration(path, text, &name, byte))
         }?;
+        let docs = self
+            .document(&declaration.path)
+            .map(|(_, source)| source.to_owned())
+            .or_else(|| std::fs::read_to_string(&declaration.path).ok())
+            .and_then(|source| doc_comment_above(&source, declaration.line));
+        let mut markdown = format!("```rust\n{}\n```", declaration.signature);
+        if let Some(docs) = docs {
+            markdown.push_str("\n\n");
+            markdown.push_str(&docs);
+        }
         Some(HoverResult {
-            markdown: format!("```rust\n{}\n```", declaration.signature),
+            markdown,
             line,
             start_column: start,
             end_column: end,
@@ -2992,6 +3007,10 @@ impl RustEngine {
     }
 
     fn member_matches(&self, ty: &str, name: &str) -> Vec<Declaration> {
+        self.member_matches_through_deref(ty, name, 0)
+    }
+
+    fn member_matches_through_deref(&self, ty: &str, name: &str, depth: usize) -> Vec<Declaration> {
         let mut paths: Vec<_> = self
             .declarations_named(name)
             .into_iter()
@@ -3046,9 +3065,65 @@ impl RustEngine {
             left.path == right.path && left.line == right.line && left.column == right.column
         });
         if matches.is_empty() {
-            return self.trait_member_matches(ty, name);
+            let inherited = self.trait_member_matches(ty, name);
+            if !inherited.is_empty() || depth >= 4 {
+                return inherited;
+            }
+            return self.deref_member_matches(ty, name, depth);
         }
         matches
+    }
+
+    /// Members that `ty` reaches by auto-deref: `JsonResponse` implements
+    /// `Deref<Target = HttpResponse>`, so `response.headers_mut()` is a method
+    /// of the type behind that alias.
+    fn deref_member_matches(&self, ty: &str, name: &str, depth: usize) -> Vec<Declaration> {
+        let mut paths: Vec<_> = self
+            .declarations_named(ty)
+            .into_iter()
+            .map(|declaration| declaration.path)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        let mut targets = Vec::new();
+        for candidate in paths {
+            let source = self
+                .open
+                .get(&candidate)
+                .map(|(_, _, text)| text.clone())
+                .or_else(|| std::fs::read_to_string(&candidate).ok());
+            let Some(source) = source.filter(|source| source.contains("Deref")) else {
+                continue;
+            };
+            let crate_name = self.crate_for(&candidate);
+            targets.extend(
+                deref_targets(&source, ty)
+                    .into_iter()
+                    .map(|target| (target, crate_name.clone())),
+            );
+        }
+        targets.sort();
+        targets.dedup();
+        for (target, crate_name) in targets.into_iter().filter(|(target, _)| target != ty) {
+            let mut matches = self.member_matches_through_deref(&target, name, depth + 1);
+            if matches.is_empty()
+                && let Some(aliased) = self.alias_target(&target)
+            {
+                matches = self.member_matches_through_deref(&aliased, name, depth + 1);
+            }
+            // `http::Response` and a framework's own `Response` can both have
+            // the method; the target is the one in the crate with the `impl`.
+            let own: Vec<_> = matches
+                .iter()
+                .filter(|member| self.crate_for(&member.path) == crate_name)
+                .cloned()
+                .collect();
+            let matches = if own.is_empty() { matches } else { own };
+            if !matches.is_empty() {
+                return matches;
+            }
+        }
+        Vec::new()
     }
 
     /// Methods that `ty` only inherits from a trait it implements, such as the
@@ -8717,6 +8792,47 @@ fn prelude_variant(owner: &str, name: &str, signature: &str) -> Option<Declarati
     Some(variant)
 }
 
+/// The `macro_rules!` of a standard-library macro such as `format!`, found
+/// in the `rust-src` sources. `word_start` is where the name begins; only a
+/// name directly followed by `!` is an invocation.
+fn std_macro_declaration(text: &str, word_start: usize, name: &str) -> Option<Declaration> {
+    let relative = match name {
+        "format" | "vec" => "alloc/src/macros.rs",
+        "print" | "println" | "eprint" | "eprintln" | "dbg" | "panic" => "std/src/macros.rs",
+        "write" | "writeln" | "assert" | "assert_eq" | "assert_ne" | "debug_assert"
+        | "debug_assert_eq" | "debug_assert_ne" | "matches" | "todo" | "unimplemented"
+        | "unreachable" | "concat" | "stringify" | "include_str" | "env" | "line" | "file"
+        | "column" | "cfg" => "core/src/macros/mod.rs",
+        _ => return None,
+    };
+    let after = text.get(word_start + name.len()..)?;
+    if !text[word_start..].starts_with(name) || !after.starts_with('!') || after.starts_with("!=") {
+        return None;
+    }
+    let path = rust_source_file(relative)?;
+    let source = std::fs::read_to_string(&path).ok()?;
+    let declared = |line: &str| {
+        line.trim_start()
+            .strip_prefix("macro_rules! ")
+            .is_some_and(|rest| {
+                rest.strip_prefix(name)
+                    .is_some_and(|tail| !tail.starts_with(is_ident))
+            })
+    };
+    // `assert` and a few more are repeated as compiler built-ins inside a
+    // nested module; the top-level declaration is the one that is documented.
+    let lines: Vec<&str> = source.lines().collect();
+    let line = lines
+        .iter()
+        .position(|line| declared(line) && !line.starts_with(char::is_whitespace))
+        .or_else(|| lines.iter().position(|line| declared(line)))?;
+    let signature = format!("macro_rules! {name}");
+    let mut declaration = std_type_target(&path, name, line, &signature);
+    declaration.kind = ItemKind::Function;
+    declaration.column = lines[line].find(name).unwrap_or(0) as u32;
+    Some(declaration)
+}
+
 /// `proc_macro` ships with the toolchain and is not a Cargo dependency, so
 /// `proc_macro::TokenStream` is found in the `rust-src` sources instead.
 fn proc_macro_item(name: &str) -> Option<Declaration> {
@@ -8826,6 +8942,78 @@ fn implemented_traits(text: &str, ty: &str) -> Vec<String> {
         stack.extend(node.named_children(&mut cursor));
     }
     traits
+}
+
+/// The `///` comment lines directly above the declaration on `line`
+/// (0-based), skipping attributes between them. Markdown, one line per line.
+fn doc_comment_above(text: &str, line: u32) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut index = (line as usize).min(lines.len());
+    let mut docs = Vec::new();
+    while index > 0 {
+        index -= 1;
+        let current = lines[index].trim();
+        if let Some(doc) = current.strip_prefix("///") {
+            if doc.starts_with('/') {
+                break;
+            }
+            docs.push(doc.strip_prefix(' ').unwrap_or(doc).to_owned());
+        } else if current.starts_with("#[") || current.starts_with("#!") {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if docs.is_empty() {
+        return None;
+    }
+    docs.reverse();
+    Some(docs.join("\n"))
+}
+
+/// `Target` of every `impl Deref for ty`, as a bare type name.
+fn deref_targets(text: &str, ty: &str) -> Vec<String> {
+    let Some(tree) = parse_tree(text) else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "impl_item"
+            && node
+                .child_by_field_name("trait")
+                .and_then(|written| written.utf8_text(text.as_bytes()).ok())
+                .and_then(named_type)
+                .as_deref()
+                == Some("Deref")
+            && node
+                .child_by_field_name("type")
+                .and_then(|written| written.utf8_text(text.as_bytes()).ok())
+                .and_then(named_type)
+                .as_deref()
+                == Some(ty)
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            let mut cursor = body.walk();
+            for item in body.named_children(&mut cursor) {
+                if item.kind() == "type_item"
+                    && item
+                        .child_by_field_name("name")
+                        .and_then(|name| name.utf8_text(text.as_bytes()).ok())
+                        == Some("Target")
+                    && let Some(target) = item
+                        .child_by_field_name("type")
+                        .and_then(|written| written.utf8_text(text.as_bytes()).ok())
+                        .and_then(named_type)
+                {
+                    targets.push(target);
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    targets
 }
 
 fn member_declarations(path: &Path, text: &str, ty: &str, name: &str) -> Vec<Declaration> {
@@ -14332,6 +14520,176 @@ fn f(auth: &Auth) {\n    auth.attempt().is_some();\n}\n";
         let line = before.bytes().filter(|byte| *byte == b'\n').count() as u32;
         let column = before.rsplit('\n').next().unwrap_or("").len() as u32 + 1;
         assert!(engine.definition(path, source, line, column).is_empty());
+    }
+
+    #[test]
+    fn definition_resolves_an_exported_macro_written_in_a_nested_module() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        let dep = root.path().join("dep");
+        for package in [&app, &dep] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("src/lib.rs"),
+            "#[macro_use]\nmod macros;\npub struct Value;\nmacro_rules! private_helper { () => {}; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("src/macros.rs"),
+            "/// Builds a value.\n#[macro_export]\nmacro_rules! json { ($v:tt) => {}; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        )
+        .unwrap();
+        let source = "use dep::{Value, json};\nfn main() {}\n";
+        let path = app.join("src/main.rs");
+        std::fs::write(&path, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+
+        let targets = definition_at(&mut engine, &path, source, "json}");
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(
+            targets[0].path,
+            dep.join("src/macros.rs").canonicalize().unwrap()
+        );
+        assert_eq!(targets[0].line, 2);
+    }
+
+    #[test]
+    fn definition_and_hover_resolve_standard_library_macros() {
+        if rust_source_file("alloc/src/macros.rs").is_none() {
+            return;
+        }
+        let path = Path::new("/tmp/macros.rs");
+        let source = "fn main() {\n    let a = &format!(\"x\");\n    println!(\"y\");\n    assert_eq!(1, 1);\n    let b = vec![1];\n    let c = a != b;\n}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        for (name, file) in [
+            ("format", "alloc/src/macros.rs"),
+            ("println", "std/src/macros.rs"),
+            ("assert_eq", "core/src/macros/mod.rs"),
+            ("vec", "alloc/src/macros.rs"),
+        ] {
+            let offset = source.find(&format!("{name}!")).unwrap() + 1;
+            let before = &source[..offset];
+            let line = before.bytes().filter(|byte| *byte == b'\n').count() as u32;
+            let column = before.rsplit('\n').next().unwrap_or("").len() as u32;
+            let targets = engine.definition(path, source, line, column);
+            assert_eq!(targets.len(), 1, "{name}: {targets:?}");
+            assert!(targets[0].path.ends_with(file), "{name}: {targets:?}");
+            let hover = engine.hover(path, source, line, column).unwrap();
+            assert!(
+                hover.markdown.contains(&format!("macro_rules! {name}")),
+                "{name}: {}",
+                hover.markdown
+            );
+        }
+    }
+
+    #[test]
+    fn a_standard_macro_name_without_a_bang_is_not_a_macro() {
+        let path = Path::new("/tmp/not_macro.rs");
+        let source = "fn main() {\n    let format = 1;\n    let _ = format;\n}\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        let targets = engine.definition(path, source, 2, 13);
+        assert!(
+            targets.iter().all(|target| target.path == path),
+            "{targets:?}"
+        );
+    }
+
+    #[test]
+    fn definition_follows_deref_to_the_method_of_the_target_type() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        let http = root.path().join("http");
+        for package in [&app, &http] {
+            std::fs::create_dir_all(package.join("src")).unwrap();
+        }
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"app\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            http.join("Cargo.toml"),
+            "[package]\nname = \"http\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            http.join("src/lib.rs"),
+            "use std::ops::Deref;\npub struct Response<B> { pub body: B }\n\
+impl<B> Response<B> {\n    /// The headers, for editing.\n    #[must_use]\n    pub fn headers_mut(&mut self) -> u8 { 0 }\n}\n\
+pub type HttpResponse = Response<u8>;\n\
+pub struct JsonResponse(HttpResponse);\n\
+impl Deref for JsonResponse {\n    type Target = HttpResponse;\n    fn deref(&self) -> &HttpResponse { &self.0 }\n}\n\
+impl JsonResponse {\n    pub fn ok() -> Self { todo!() }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nhttp = { path = \"../http\" }\n",
+        )
+        .unwrap();
+        let source = "use http::JsonResponse;\nfn main() {\n    let mut response = JsonResponse::ok();\n    let headers = response.headers_mut();\n}\n";
+        let path = app.join("src/main.rs");
+        std::fs::write(&path, source).unwrap();
+        let mut engine = RustEngine::pending(root.path());
+        engine.install(RustEngine::build(root.path()));
+
+        let targets = definition_at(&mut engine, &path, source, "headers_mut");
+        assert_eq!(targets.len(), 1, "{targets:?}");
+        assert_eq!(
+            targets[0].path,
+            http.join("src/lib.rs").canonicalize().unwrap()
+        );
+        assert_eq!(targets[0].line, 5);
+    }
+
+    #[test]
+    fn doc_comment_above_reads_triple_slash_lines_and_skips_attributes() {
+        let source = "fn a() {}\n\n/// First.\n///\n/// Second `code`.\n#[must_use]\npub fn b() {}\n//// not a doc\nfn c() {}\n";
+        assert_eq!(
+            doc_comment_above(source, 6).as_deref(),
+            Some("First.\n\nSecond `code`.")
+        );
+        assert_eq!(doc_comment_above(source, 0), None);
+        assert_eq!(doc_comment_above(source, 8), None);
+    }
+
+    #[test]
+    fn hover_shows_the_doc_comment_of_the_declaration() {
+        let path = Path::new("/tmp/documented.rs");
+        let source = "/// Brews one cup.\n/// Takes minutes.\nfn brew(minutes: u8) {}\nfn main() { brew(1); }\n";
+        let mut engine = RustEngine::pending(Path::new("/tmp"));
+        engine.install(Built::default());
+        let hover = engine.hover(path, source, 3, 13).unwrap();
+        assert!(
+            hover.markdown.starts_with("```rust\nfn brew(minutes: u8)"),
+            "{}",
+            hover.markdown
+        );
+        assert!(
+            hover.markdown.ends_with("Brews one cup.\nTakes minutes."),
+            "{}",
+            hover.markdown
+        );
     }
 
     #[test]

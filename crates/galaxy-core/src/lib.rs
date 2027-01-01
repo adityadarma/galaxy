@@ -24,6 +24,7 @@ pub mod grapheme;
 pub mod history;
 pub mod index_scheduler;
 pub mod javascript;
+pub mod json_diagnostics;
 pub mod jsonc;
 pub mod keymap;
 pub mod lang;
